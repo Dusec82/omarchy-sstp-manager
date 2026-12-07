@@ -11,13 +11,19 @@ A third-party Quickshell plugin for managing `sstp-client` VPN connections from 
 
 Profiles are stored in `~/.config/omarchy/sstp-manager/profiles/` with directory permissions `0700` and file permissions `0600`. The first connect, disconnect, or test may prompt for Polkit authentication. Runtime connection logs are stored in `/run/omarchy-sstp-manager/` and are removed at reboot.
 
+## Updating
+
+After updating the plugin, rerun `sudo ./scripts/install.sh` from its updated directory if `scripts/privileged.py` or `scripts/route-hook.py` changed. These files are copied to system directories and are not refreshed by updating the plugin files alone.
+
 ## Usage
 
 Click the SSTP bar icon to add, edit, duplicate, delete, test, connect, or disconnect profiles. The panel shows connection state, the VPN IPv4 address and interface when detected, DNS, uptime, and recent logs.
 
 For split tunneling, leave **Route all traffic through VPN** unchecked and add work networks as CIDR ranges, for example `192.168.1.0/24` and `10.20.0.0/16`. Use `/32` for one IPv4 host. PPP hooks install these routes on the VPN interface and remove them when it disconnects. Other traffic keeps its normal route. **Check routes** reports whether the configured work routes use PPP and whether Internet traffic follows the selected route mode.
 
-Enable **Route all traffic through VPN** only if the VPN server forwards Internet traffic. The profile also supports server-route preservation, TLS hostname extension, certificate warning mode, a CA certificate, an HTTP proxy, detailed connection logs, and a curated set of PPP options. Only port 443 is currently supported by the installed `sstpc` command line; TLS protocol version selection is not exposed.
+Enable **Route all traffic through VPN** only if the VPN server forwards Internet traffic. The profile also supports server-route preservation, TLS hostname extension, certificate warning mode, a CA certificate, detailed connection logs, and a curated set of PPP options. SSTP uses port 443; custom port selection and TLS protocol version selection are not exposed by the installed `sstpc` command line.
+
+Each profile can optionally set **Corporate DNS servers** and **DNS routing domains**. Enter both fields, comma-separated, for example `10.36.10.10, 10.36.0.15` and `corp.local`. The plugin assigns the DNS servers to the PPP interface and makes those domains route-only (`~corp.local`) in `systemd-resolved`; other DNS queries keep their normal resolver. The settings are removed when PPP disconnects. This requires applications' system resolver to use `systemd-resolved` for per-link routing to take effect. For `.local` domains, an NSS `mdns_minimal [NOTFOUND=return]` rule placed before `resolve` can stop lookup before unicast DNS is tried; the plugin does not change system-wide `/etc/resolv.conf` or `/etc/nsswitch.conf`.
 
 Use **View log** to show recent SSTP/PPP output and **Clear log** to empty the current runtime log. Logs are temporary and disappear at reboot. For troubleshooting, enable detailed logging in the profile, reconnect, and watch `tail -F /run/omarchy-sstp-manager/$(id -u).log`; disable detailed logging afterwards.
 
@@ -36,13 +42,19 @@ The helper passes PPP `noauth` for client mode. This disables server authenticat
 
 Профили хранятся в `~/.config/omarchy/sstp-manager/profiles/`: права каталога — `0700`, файлов — `0600`. При первом подключении, отключении или тестировании Polkit может запросить подтверждение администратора. Текущие журналы соединения находятся в `/run/omarchy-sstp-manager/` и удаляются при перезагрузке.
 
+## Обновление
+
+После обновления плагина повторно выполните `sudo ./scripts/install.sh` из обновлённого каталога, если изменились `scripts/privileged.py` или `scripts/route-hook.py`. Эти файлы копируются в системные каталоги, поэтому обновление файлов плагина само по себе их не заменяет.
+
 ## Использование
 
 Нажмите значок SSTP в панели, чтобы добавлять, изменять, дублировать и удалять профили, тестировать соединение, подключаться и отключаться. Панель показывает состояние соединения, IPv4-адрес и интерфейс VPN (если определены), DNS, время работы и журнал.
 
 Для split tunneling оставьте переключатель **Route all traffic through VPN** выключенным и добавьте рабочие сети в формате CIDR, например `192.168.1.0/24` и `10.20.0.0/16`. Для одного IPv4-хоста используйте `/32`. PPP hooks добавляют маршруты через интерфейс VPN и удаляют их при отключении. Остальной трафик идёт обычным маршрутом. Кнопка **Check routes** показывает, направлены ли рабочие сети через PPP и соответствует ли маршрут в Интернет выбранному режиму.
 
-Включайте **Route all traffic through VPN**, только если VPN-сервер маршрутизирует трафик в Интернет. Профиль также поддерживает сохранение маршрута к серверу, TLS hostname extension, предупреждение о сертификате, CA-сертификат, HTTP proxy, подробные журналы и ограниченный список PPP-параметров. Установленная версия `sstpc` поддерживает только порт 443; выбрать версию TLS через командную строку нельзя.
+Включайте **Route all traffic through VPN**, только если VPN-сервер маршрутизирует трафик в Интернет. Профиль также поддерживает сохранение маршрута к серверу, TLS hostname extension, предупреждение о сертификате, CA-сертификат, подробные журналы и ограниченный список PPP-параметров. SSTP использует порт 443; установленная версия `sstpc` не позволяет выбирать порт или версию TLS через командную строку.
+
+В профиле можно дополнительно указать **Corporate DNS servers** и **DNS routing domains**. Заполните оба поля, перечисляя значения через запятую, например `10.36.10.10, 10.36.0.15` и `corp.local`. Плагин назначит DNS-серверы интерфейсу PPP и добавит домены как домены-маршруты (`~corp.local`) в `systemd-resolved`; остальные DNS-запросы продолжат использовать обычный резолвер. Настройки удаляются при отключении PPP. Для этого приложения должны использовать системный резолвер `systemd-resolved`. Для доменов `.local` правило NSS `mdns_minimal [NOTFOUND=return]`, расположенное перед `resolve`, может завершить поиск до обращения к unicast DNS. Плагин не изменяет глобальные `/etc/resolv.conf` и `/etc/nsswitch.conf`.
 
 Нажмите **View log**, чтобы открыть последние сообщения SSTP/PPP, и **Clear log**, чтобы очистить текущий журнал. Журналы временные и удаляются при перезагрузке. Для диагностики включите подробный журнал в профиле, переподключитесь и наблюдайте за файлом командой `tail -F /run/omarchy-sstp-manager/$(id -u).log`; после диагностики отключите подробное логирование.
 

@@ -13,7 +13,7 @@ BASE = Path.home() / ".config/omarchy/sstp-manager"
 PROFILES = BASE / "profiles"
 LOG = BASE / "sstp-manager.log"
 ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,48}$")
-ALLOWED = {"name", "server", "port", "username", "password", "certWarn", "saveServerRoute", "proxy", "tlsVersion", "caCert", "routeMode", "routes", "pppOptions", "debugLogging", "tlsExt"}
+ALLOWED = {"name", "server", "port", "username", "password", "certWarn", "saveServerRoute", "proxy", "tlsVersion", "caCert", "routeMode", "routes", "dnsServers", "dnsDomains", "pppOptions", "debugLogging", "tlsExt"}
 
 
 def ensure_dirs():
@@ -70,6 +70,31 @@ def valid_profile(data):
     data["routes"] = list(dict.fromkeys(clean_routes))
     if data["routeMode"] == "split" and not data["routes"]:
         raise ValueError("Add at least one work network for split tunneling, or enable full-tunnel mode")
+    dns_servers = data.get("dnsServers", [])
+    dns_domains = data.get("dnsDomains", [])
+    if not isinstance(dns_servers, list) or len(dns_servers) > 8:
+        raise ValueError("Corporate DNS servers must be a list of at most 8 IP addresses")
+    clean_dns_servers = []
+    for server in dns_servers:
+        try:
+            address = ipaddress.ip_address(str(server).strip())
+        except ValueError as error:
+            raise ValueError("Corporate DNS servers must be IPv4 or IPv6 addresses") from error
+        clean_dns_servers.append(str(address))
+    data["dnsServers"] = list(dict.fromkeys(clean_dns_servers))
+    if not isinstance(dns_domains, list) or len(dns_domains) > 32:
+        raise ValueError("DNS routing domains must be a list of at most 32 domains")
+    clean_dns_domains = []
+    for domain in dns_domains:
+        if not isinstance(domain, str):
+            raise ValueError("DNS routing domains must be domain names")
+        normalized = domain.strip().lower().removeprefix("~").rstrip(".")
+        if len(normalized) > 253 or not re.fullmatch(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", normalized):
+            raise ValueError("Invalid DNS routing domain: " + domain)
+        clean_dns_domains.append(normalized)
+    data["dnsDomains"] = list(dict.fromkeys(clean_dns_domains))
+    if bool(data["dnsServers"]) != bool(data["dnsDomains"]):
+        raise ValueError("Set both corporate DNS servers and DNS routing domains, or leave both empty")
     allowed_ppp = {"require-mschap-v2", "refuse-eap", "usepeerdns", "defaultroute", "nodefaultroute", "noauth", "noipdefault", "noccp", "mtu"}
     opts = data.get("pppOptions", [])
     if not isinstance(opts, list):
@@ -194,7 +219,9 @@ def run():
                             dns.append(fields[1])
                 except OSError:
                     continue
-            value["dns"] = dns
+            value["dns"] = value.get("dnsServers") or dns
+            value.setdefault("dnsDomains", [])
+            value.setdefault("dnsErrors", [])
             print(json.dumps(value))
         except FileNotFoundError:
             print('{"state":"disconnected","profileId":"","ip":"","since":0,"message":""}')

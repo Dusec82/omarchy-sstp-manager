@@ -26,12 +26,14 @@ Panel {
   property string logText: ""
   property var routeTokens: []
   property string routeInput: ""
+  property string dnsServerInput: ""
+  property string dnsDomainInput: ""
   property var routeDiagnostics: ({})
   property bool routeDiagnosticsReady: false
   property string message: ""
   property string currentOperation: ""
   property string pendingInput: ""
-  property var draft: ({ id: "", name: "", server: "", port: 443, username: "", password: "", certWarn: false, saveServerRoute: true, proxy: "", tlsVersion: "default", caCert: "", routeMode: "split", routes: [], pppOptions: ["require-mschap-v2", "refuse-eap", "usepeerdns", "noauth"], debugLogging: false, tlsExt: false })
+  property var draft: ({ id: "", name: "", server: "", port: 443, username: "", password: "", certWarn: false, saveServerRoute: true, proxy: "", tlsVersion: "default", caCert: "", routeMode: "split", routes: [], dnsServers: [], dnsDomains: [], pppOptions: ["require-mschap-v2", "refuse-eap", "usepeerdns", "noauth"], debugLogging: false, tlsExt: false })
   readonly property string pluginDir: Quickshell.env("HOME") + "/.config/omarchy/plugins/" + String(manifest.id || "org.dusec.sstp-manager")
   readonly property color dim: Qt.darker(barForeground, 1.6)
   readonly property string dnsText: activeStatus.dns && activeStatus.dns.length > 0 ? " · DNS " + activeStatus.dns.join(", ") : ""
@@ -55,18 +57,22 @@ Panel {
     fullRouteDraft = draft.routeMode === "full"
     routeTokens = draft.routes.slice()
     routeInput = ""
+    dnsServerInput = (draft.dnsServers || []).join(", ")
+    dnsDomainInput = (draft.dnsDomains || []).join(", ")
     routeDiagnosticsReady = false
     selectedId = item.id
     editing = true
     message = ""
   }
   function newProfile() {
-    draft = ({ id: "", name: "", server: "", port: 443, username: "", password: "", certWarn: false, saveServerRoute: true, proxy: "", tlsVersion: "default", caCert: "", routeMode: "split", routes: [], pppOptions: ["require-mschap-v2", "refuse-eap", "usepeerdns", "noauth"], debugLogging: false, tlsExt: false })
+    draft = ({ id: "", name: "", server: "", port: 443, username: "", password: "", certWarn: false, saveServerRoute: true, proxy: "", tlsVersion: "default", caCert: "", routeMode: "split", routes: [], dnsServers: [], dnsDomains: [], pppOptions: ["require-mschap-v2", "refuse-eap", "usepeerdns", "noauth"], debugLogging: false, tlsExt: false })
     selectedId = ""
     editing = true
     fullRouteDraft = false
     routeTokens = []
     routeInput = ""
+    dnsServerInput = ""
+    dnsDomainInput = ""
     routeDiagnosticsReady = false
   }
   function addRoutes() {
@@ -94,8 +100,11 @@ Panel {
   function saveProfile() {
     var id = selectedId || "p" + Date.now().toString(36)
     draft.id = id
+    draft.port = 443
     draft.routeMode = fullRouteDraft ? "full" : "split"
     draft.routes = routeTokens.slice()
+    draft.dnsServers = dnsServerInput.split(",").map(function(item) { return item.trim() }).filter(function(item) { return item !== "" })
+    draft.dnsDomains = dnsDomainInput.split(",").map(function(item) { return item.trim() }).filter(function(item) { return item !== "" })
     run("save", [], JSON.stringify({ id: id, profile: draft }) + "\n")
   }
   function connectProfile(id) { selectedId = id; routeDiagnosticsReady = false; run("connect", [id]) }
@@ -218,6 +227,15 @@ Panel {
           text: root.activeStatus.state === "connected" ? "Connected · " + (root.activeStatus.profileName || "") + (root.activeStatus.ip ? " · " + root.activeStatus.ip : "") + (root.activeStatus.pppInterface ? " · " + root.activeStatus.pppInterface : "") + root.dnsText + " · " + Backend.elapsedSince(root.activeStatus.since) : root.activeStatus.state === "connecting" ? "Connecting…" : root.activeStatus.state === "error" ? (root.activeStatus.message || "Connection error") : "Disconnected"
           wrapMode: Text.Wrap
         }
+        Text {
+          visible: root.activeStatus.state === "connected" && (root.activeStatus.dnsErrors || []).length > 0
+          Layout.fillWidth: true
+          Layout.minimumWidth: 0
+          textFormat: Text.PlainText
+          color: Commons.Color.urgent
+          wrapMode: Text.Wrap
+          text: "VPN DNS setup failed: " + (root.activeStatus.dnsErrors || []).join("; ")
+        }
         Button {
           Layout.minimumWidth: 0
           visible: root.activeStatus.state === "connected" || root.activeStatus.state === "connecting"
@@ -324,28 +342,21 @@ Panel {
           Layout.maximumWidth: popup.contentWidth
           TextField { Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.maximumWidth: popup.contentWidth; placeholderText: "Profile name"; text: root.draft.name; onTextChanged: root.draft.name = text }
           TextField { Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.maximumWidth: popup.contentWidth; placeholderText: "Server hostname or IP"; text: root.draft.server; onTextChanged: root.draft.server = text }
-          RowLayout {
-            Layout.fillWidth: true
-            Layout.minimumWidth: 0
-            Layout.maximumWidth: popup.contentWidth
-            TextField {
-              Layout.fillWidth: true
-              Layout.minimumWidth: 0
-              Layout.maximumWidth: popup.contentWidth
-              placeholderText: "Port"
-              text: String(root.draft.port || 443)
-              validator: IntValidator {
-                bottom: 1
-                top: 65535
-              }
-              onTextChanged: if (acceptableInput) root.draft.port = Number(text)
-            }
-            TextField { Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.maximumWidth: popup.contentWidth; placeholderText: "Username"; text: root.draft.username; onTextChanged: root.draft.username = text }
-          }
+          TextField { Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.maximumWidth: popup.contentWidth; placeholderText: "Username"; text: root.draft.username; onTextChanged: root.draft.username = text }
           TextField { Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.maximumWidth: popup.contentWidth; placeholderText: root.selectedId ? "Password (blank keeps saved password)" : "Password"; echoMode: TextInput.Password; text: root.draft.password; onTextChanged: root.draft.password = text }
-          TextField { Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.maximumWidth: popup.contentWidth; placeholderText: "HTTP proxy (optional): http://proxy:8080"; text: root.draft.proxy; onTextChanged: root.draft.proxy = text }
           TextField { Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.maximumWidth: popup.contentWidth; placeholderText: "CA certificate path (optional)"; text: root.draft.caCert; onTextChanged: root.draft.caCert = text }
           TextField { Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.maximumWidth: popup.contentWidth; placeholderText: "PPP options, comma-separated"; text: (root.draft.pppOptions || []).join(", "); onTextChanged: root.draft.pppOptions = text.split(",").map(function(item) { return item.trim() }).filter(function(item) { return item !== "" }) }
+          TextField { Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.maximumWidth: popup.contentWidth; placeholderText: "Corporate DNS servers, e.g. 10.36.10.10, 10.36.0.15"; text: root.dnsServerInput; onTextChanged: root.dnsServerInput = text }
+          TextField { Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.maximumWidth: popup.contentWidth; placeholderText: "DNS routing domains, e.g. corp.local"; text: root.dnsDomainInput; onTextChanged: root.dnsDomainInput = text }
+          Text {
+            Layout.fillWidth: true
+            Layout.minimumWidth: 0
+            Layout.maximumWidth: popup.contentWidth - Style.space(24)
+            text: "Optional. Enter both DNS servers and domains, separated by commas. Domains are routed only through the VPN DNS. Applied per VPN link with systemd-resolved; for .local names, the system resolver must allow unicast DNS lookup."
+            textFormat: Text.PlainText
+            color: root.dim
+            wrapMode: Text.Wrap
+          }
           CheckBox { Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.maximumWidth: popup.contentWidth; text: "Ignore certificate warnings"; checked: root.draft.certWarn; onToggled: root.draft.certWarn = checked }
           CheckBox { Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.maximumWidth: popup.contentWidth; text: "Detailed connection logs"; checked: root.draft.debugLogging === true; onToggled: root.draft.debugLogging = checked }
           CheckBox { Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.maximumWidth: popup.contentWidth; text: "Send TLS hostname extension (--tls-ext)"; checked: root.draft.tlsExt; onToggled: root.draft.tlsExt = checked }

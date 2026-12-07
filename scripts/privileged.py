@@ -47,6 +47,32 @@ def normalized_routes(value):
     return list(dict.fromkeys(routes))
 
 
+def normalized_dns(profile):
+    servers = profile.get("dnsServers", [])
+    domains = profile.get("dnsDomains", [])
+    if not isinstance(servers, list) or len(servers) > 8:
+        raise RuntimeError("Corporate DNS servers must contain at most 8 IP addresses")
+    if not isinstance(domains, list) or len(domains) > 32:
+        raise RuntimeError("DNS routing domains must contain at most 32 domains")
+    clean_servers = []
+    for server in servers:
+        try:
+            clean_servers.append(str(ipaddress.ip_address(str(server).strip())))
+        except ValueError as error:
+            raise RuntimeError("Corporate DNS servers must be IPv4 or IPv6 addresses") from error
+    clean_domains = []
+    for domain in domains:
+        normalized = str(domain).strip().lower().removeprefix("~").rstrip(".")
+        if len(normalized) > 253 or not re.fullmatch(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", normalized):
+            raise RuntimeError("Invalid DNS routing domain: " + str(domain))
+        clean_domains.append(normalized)
+    clean_servers = list(dict.fromkeys(clean_servers))
+    clean_domains = list(dict.fromkeys(clean_domains))
+    if bool(clean_servers) != bool(clean_domains):
+        raise RuntimeError("Set both corporate DNS servers and DNS routing domains, or leave both empty")
+    return clean_servers, clean_domains
+
+
 def write_route_state(path, value):
     temporary = path.with_suffix(".tmp")
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
@@ -79,7 +105,7 @@ def main():
         except (FileNotFoundError, ProcessLookupError, ValueError):
             pid_file.unlink(missing_ok=True)
         remove_profile_secrets(uid, ident)
-        state_file.write_text(json.dumps({"state": "disconnected", "profileId": "", "profileName": "", "ip": "", "pppInterface": "", "splitRoutes": [], "installedRoutes": [], "routeErrors": [], "since": 0, "message": ""}))
+        state_file.write_text(json.dumps({"state": "disconnected", "profileId": "", "profileName": "", "ip": "", "pppInterface": "", "splitRoutes": [], "installedRoutes": [], "routeErrors": [], "dnsServers": [], "dnsDomains": [], "dnsErrors": [], "since": 0, "message": ""}))
         os.chmod(state_file, 0o644)
         print("Disconnected")
         return
@@ -99,6 +125,7 @@ def main():
     if route_mode not in ("split", "full"):
         raise RuntimeError("Invalid route mode")
     routes = normalized_routes(profile.get("routes", [])) if route_mode == "split" else []
+    dns_servers, dns_domains = normalized_dns(profile)
     if route_mode == "split" and not routes:
         raise RuntimeError("Add at least one work network for split tunneling, or enable full-tunnel mode")
     host = str(profile.get("server", ""))
@@ -183,9 +210,12 @@ def main():
         "profileId": ident,
         "routeMode": route_mode,
         "routes": routes,
+        "dnsServers": dns_servers,
+        "dnsDomains": dns_domains,
         "interface": "",
         "installed": [],
         "errors": [],
+        "dnsErrors": [],
     })
     try:
         install_secret(route_token, name, secret)
@@ -198,7 +228,7 @@ def main():
     os.close(fd)
     pid_file.write_text(str(child.pid))
     os.chmod(pid_file, 0o644)
-    state_file.write_text(json.dumps({"state": "connecting", "profileId": ident, "profileName": str(profile.get("name", "SSTP"))[:80], "ip": "", "pppInterface": "", "routeMode": route_mode, "splitRoutes": routes, "installedRoutes": [], "routeErrors": [], "since": int(time.time()), "message": ""}))
+    state_file.write_text(json.dumps({"state": "connecting", "profileId": ident, "profileName": str(profile.get("name", "SSTP"))[:80], "ip": "", "pppInterface": "", "routeMode": route_mode, "splitRoutes": routes, "installedRoutes": [], "routeErrors": [], "dnsServers": dns_servers, "dnsDomains": dns_domains, "dnsErrors": [], "since": int(time.time()), "message": ""}))
     os.chmod(state_file, 0o644)
     time.sleep(0.7)
     if child.poll() is not None:

@@ -51,6 +51,20 @@ def read_state(path):
             raise RuntimeError("default routes are not accepted by split-route hooks")
         normalized.append(str(network))
     value["routes"] = list(dict.fromkeys(normalized))
+    servers = value.get("dnsServers", [])
+    domains = value.get("dnsDomains", [])
+    if not isinstance(servers, list) or len(servers) > 8 or not isinstance(domains, list) or len(domains) > 32:
+        raise RuntimeError("invalid DNS route state")
+    value["dnsServers"] = list(dict.fromkeys(str(ipaddress.ip_address(server)) for server in servers))
+    clean_domains = []
+    for domain in domains:
+        normalized_domain = str(domain).strip().lower().removeprefix("~").rstrip(".")
+        if not re.fullmatch(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", normalized_domain):
+            raise RuntimeError("invalid DNS routing domain")
+        clean_domains.append(normalized_domain)
+    value["dnsDomains"] = list(dict.fromkeys(clean_domains))
+    if bool(value["dnsServers"]) != bool(value["dnsDomains"]):
+        raise RuntimeError("DNS servers and routing domains must be configured together")
     return value
 
 
@@ -90,6 +104,46 @@ def route_command(action, network, interface):
         timeout=5,
         check=False,
     )
+
+
+def resolver_command(*arguments):
+    return subprocess.run(
+        ["/usr/bin/resolvectl", *arguments],
+        text=True,
+        capture_output=True,
+        timeout=5,
+        check=False,
+    )
+
+
+def apply_dns(state, interface):
+    errors = []
+    if not state["dnsServers"]:
+        return errors
+    result = resolver_command("dns", interface, *state["dnsServers"])
+    if result.returncode:
+        detail = (result.stderr or result.stdout).strip()[:240]
+        errors.append("DNS servers: " + (detail or "resolvectl failed"))
+    route_domains = ["~" + domain for domain in state["dnsDomains"]]
+    result = resolver_command("domain", interface, *route_domains)
+    if result.returncode:
+        detail = (result.stderr or result.stdout).strip()[:240]
+        errors.append("DNS routing domains: " + (detail or "resolvectl failed"))
+    for error in errors:
+        log(syslog.LOG_ERR, "could not configure DNS on %s: %s" % (interface, error))
+    return errors
+
+
+def revert_dns(state, interface):
+    if not state["dnsServers"]:
+        return []
+    result = resolver_command("revert", interface)
+    if result.returncode:
+        detail = (result.stderr or result.stdout).strip()[:240]
+        error = "DNS cleanup: " + (detail or "resolvectl failed")
+        log(syslog.LOG_WARNING, "could not revert DNS on %s: %s" % (interface, error))
+        return [error]
+    return []
 
 
 def main():
@@ -134,6 +188,9 @@ def main():
             "splitRoutes": state["routes"],
             "installedRoutes": state["installed"],
             "routeErrors": state["errors"],
+            "dnsServers": state["dnsServers"],
+            "dnsDomains": state["dnsDomains"],
+            "dnsErrors": apply_dns(state, interface),
         })
         return 0
 
@@ -147,7 +204,8 @@ def main():
         else:
             detail = (result.stderr or result.stdout).strip()[:240]
             log(syslog.LOG_WARNING, "could not remove %s dev %s: %s" % (network, interface, detail))
-    update_runtime(uid, profile_id, {"pppInterface": "", "installedRoutes": []})
+    dns_errors = revert_dns(state, interface)
+    update_runtime(uid, profile_id, {"pppInterface": "", "installedRoutes": [], "dnsErrors": dns_errors})
     remove_secret(token)
     state_path.unlink(missing_ok=True)
     return 0
