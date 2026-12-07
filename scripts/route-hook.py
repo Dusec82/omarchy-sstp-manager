@@ -107,28 +107,58 @@ def route_command(action, network, interface):
 
 
 def resolver_command(*arguments):
-    return subprocess.run(
-        ["/usr/bin/resolvectl", *arguments],
-        text=True,
-        capture_output=True,
-        timeout=5,
-        check=False,
-    )
+    command = ["/usr/bin/resolvectl", *arguments]
+    try:
+        return subprocess.run(
+            command,
+            text=True,
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(command, 124, "", "resolvectl timed out")
+    except OSError as error:
+        return subprocess.CompletedProcess(command, 127, "", str(error))
+
+
+def resolver_error(result, fallback):
+    return (result.stderr or result.stdout).strip()[:240] or fallback
+
+
+def rollback_dns(interface):
+    result = resolver_command("revert", interface)
+    if result.returncode == 0:
+        return ""
+    detail = resolver_error(result, "resolvectl revert failed")
+    log(syslog.LOG_ERR, "could not roll back DNS on %s: %s" % (interface, detail))
+    return "DNS rollback: " + detail
 
 
 def apply_dns(state, interface):
     errors = []
     if not state["dnsServers"]:
         return errors
-    result = resolver_command("dns", interface, *state["dnsServers"])
-    if result.returncode:
-        detail = (result.stderr or result.stdout).strip()[:240]
-        errors.append("DNS servers: " + (detail or "resolvectl failed"))
+
+    # Install the routing scope first so adding DNS servers cannot temporarily
+    # make them eligible for unrelated queries on this link.
     route_domains = ["~" + domain for domain in state["dnsDomains"]]
     result = resolver_command("domain", interface, *route_domains)
     if result.returncode:
-        detail = (result.stderr or result.stdout).strip()[:240]
-        errors.append("DNS routing domains: " + (detail or "resolvectl failed"))
+        errors.append("DNS routing domains: " + resolver_error(result, "resolvectl failed"))
+        rollback_error = rollback_dns(interface)
+        if rollback_error:
+            errors.append(rollback_error)
+        for error in errors:
+            log(syslog.LOG_ERR, "could not configure DNS on %s: %s" % (interface, error))
+        return errors
+
+    result = resolver_command("dns", interface, *state["dnsServers"])
+    if result.returncode:
+        errors.append("DNS servers: " + resolver_error(result, "resolvectl failed"))
+        rollback_error = rollback_dns(interface)
+        if rollback_error:
+            errors.append(rollback_error)
     for error in errors:
         log(syslog.LOG_ERR, "could not configure DNS on %s: %s" % (interface, error))
     return errors
@@ -139,8 +169,7 @@ def revert_dns(state, interface):
         return []
     result = resolver_command("revert", interface)
     if result.returncode:
-        detail = (result.stderr or result.stdout).strip()[:240]
-        error = "DNS cleanup: " + (detail or "resolvectl failed")
+        error = "DNS cleanup: " + resolver_error(result, "resolvectl failed")
         log(syslog.LOG_WARNING, "could not revert DNS on %s: %s" % (interface, error))
         return [error]
     return []
