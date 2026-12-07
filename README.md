@@ -29,10 +29,6 @@ Use **View log** to show recent SSTP/PPP output and **Clear log** to empty the c
 
 The helper passes PPP `noauth` for client mode. This disables server authentication at the PPP layer; SSTP server identity is still checked with TLS certificates, and profile credentials still authenticate the client. `--cert-warn` weakens certificate verification. Passwords are stored in user-owned profile files with mode `0600`; profile saves send form data to the backend over stdin. While connected, the privileged helper keeps the password in a root-only `/etc/ppp/chap-secrets` entry so `pppd` can authenticate without putting the password in process arguments. The managed entry is removed when PPP goes down or a test connection ends.
 
-## Разработка
-
-Запустите `omarchy plugin validate .` из корня репозитория. QML-код использует API Quickshell и компоненты Omarchy `qs.Ui` и `qs.Commons`. Плагин загружается в существующий `omarchy-shell` и не должен запускать отдельный процесс Quickshell.
-
 ## Установка
 
 1. Установите зависимости: `sudo pacman -S sstp-client ppp python`.
