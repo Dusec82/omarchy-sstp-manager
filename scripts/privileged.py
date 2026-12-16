@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from vpn_session import publish, session_lock
 from vpn_events import emit, open_log, record
 from chap_secrets import install_secret, remove_profile_secrets, remove_secret
 
@@ -163,6 +164,22 @@ def main(quick=False):
     operations = ("connect", "disconnect", "revoke") if quick else ("connect", "disconnect", "test", "approve")
     if uid <= 0 or op not in operations or not ID_RE.fullmatch(ident):
         raise RuntimeError("Unsupported operation or profile id")
+    if quick and op != "revoke" and not (GRANTS / f"{uid}-{ident}.v2").is_file():
+        raise RuntimeError("Passwordless access has not been approved for this profile")
+    # Do not let a caller stall the session lock by withholding stdin.
+    secret = None
+    if op in ("connect", "test", "approve"):
+        raw, _, _ = read_snapshot(user, ident)
+        secret = read_vpn_secret(raw)
+        expected = hashlib.sha256(raw).digest()
+    else:
+        expected = None
+    with session_lock(STATE_DIR, uid):
+        run_locked(user, op, ident, quick, secret, expected)
+
+
+def run_locked(user, op, ident, quick, secret, expected):
+    uid = user.pw_uid
     grant = GRANTS / ("%d-%s.v2" % (uid, ident))
     if op == "revoke":
         grant.unlink(missing_ok=True)
@@ -172,31 +189,37 @@ def main(quick=False):
         raise RuntimeError("Passwordless access has not been approved for this profile")
     if quick or op != "disconnect":
         raw, digest, timestamp = read_snapshot(user, ident)
+        if expected is not None and hashlib.sha256(raw).digest() != expected:
+            raise RuntimeError("Profile changed during connection. Try again.")
         authorized = grant.read_bytes() if quick else b""
         if quick and not secrets.compare_digest(authorized[:32], digest):
             raise RuntimeError("Profile changed. Approve passwordless access again")
-    STATE_DIR.mkdir(mode=0o755, parents=True, exist_ok=True)
-    os.chmod(STATE_DIR, 0o755)
     pid_file = STATE_DIR / (str(uid) + ".pid")
     state_file = STATE_DIR / (str(uid) + ".json")
     if op == "disconnect":
-        if quick and json.loads(state_file.read_text()).get("profileId") != ident:
-            raise RuntimeError("The active VPN does not match the approved profile")
         try:
-            session = json.loads(state_file.read_text()).get("session", "")
-        except (OSError, ValueError):
-            session = ""
+            current = json.loads(state_file.read_text())
+        except FileNotFoundError:
+            current = {}
+        if quick and current.get("profileId") != ident:
+            raise RuntimeError("The active VPN does not match the approved profile")
+        session = current.get("session", "")
         emit(uid, session, "disconnect")
         try:
             pid = int(pid_file.read_text().strip())
             if managed_process(pid):
                 os.killpg(pid, signal.SIGTERM)
-            pid_file.unlink(missing_ok=True)
-        except (FileNotFoundError, ProcessLookupError, ValueError):
-            pid_file.unlink(missing_ok=True)
-        remove_profile_secrets(uid, ident)
-        state_file.write_text(json.dumps({"state": "disconnected", "profileId": "", "profileName": "", "ip": "", "pppInterface": "", "splitRoutes": [], "installedRoutes": [], "routeErrors": [], "dnsServers": [], "dnsDomains": [], "dnsErrors": [], "since": 0, "message": ""}))
-        os.chmod(state_file, 0o644)
+                deadline = time.monotonic() + 3
+                while managed_process(pid):
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("VPN is still stopping. Try disconnecting again.")
+                    time.sleep(0.05)
+        except (FileNotFoundError, ProcessLookupError):
+            pass
+        pid_file.unlink(missing_ok=True)
+        publish(state_file, {"state": "disconnected", "session": session, "profileId": "", "profileName": "",
+                             "ip": "", "pppInterface": "", "since": 0, "message": ""})
+        remove_profile_secrets(uid, current.get("profileId") or ident)
         emit(uid, session, "stopSent", "", "INFO", True)
         print("Disconnected")
         return
@@ -216,7 +239,6 @@ def main(quick=False):
     name = str(profile.get("username", ""))
     if not re.fullmatch(r"[a-f0-9]{32}", str(profile.get("secretId", ""))) or "password" in profile:
         raise RuntimeError("Migrate the profile to Secret Service using the updated SSTP Manager")
-    secret = read_vpn_secret(raw)
     if not host or len(host) > 253 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.:%_-]*", host):
         raise RuntimeError("Invalid server")
     if not name or len(name) > 256 or any(c in name for c in "\n\r\x00"):
@@ -272,6 +294,11 @@ def main(quick=False):
         approve(grant, digest + proof, timestamp)
         grant.with_suffix("").unlink(missing_ok=True)
         return
+    if pid_file.exists():
+        existing_pid = int(pid_file.read_text().strip())
+        if managed_process(existing_pid):
+            raise RuntimeError("A connection is already starting or active")
+        pid_file.unlink(missing_ok=True)
     session = secrets.token_hex(6)
     fd = open_log(uid)
     record(fd, session, "testStart" if op == "test" else "start", ident)
@@ -293,14 +320,6 @@ def main(quick=False):
             remove_secret(route_token)
             os.close(fd)
         return
-    if pid_file.exists():
-        try:
-            existing_pid = int(pid_file.read_text().strip())
-            if managed_process(existing_pid):
-                raise RuntimeError("A connection is already starting or active")
-            pid_file.unlink(missing_ok=True)
-        except ProcessLookupError:
-            pid_file.unlink(missing_ok=True)
     ROUTE_STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(ROUTE_STATE_DIR, 0o700)
     args.extend(["ipparam", route_token])
@@ -318,6 +337,7 @@ def main(quick=False):
         "errors": [],
         "dnsErrors": [],
     })
+    child = None
     try:
         install_secret(route_token, name, secret)
         logger = filtered_output(user, session, fd)
@@ -325,23 +345,33 @@ def main(quick=False):
             child = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=logger.stdin,
                                      stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)
         record(fd, session, "spawn", child.pid, "INFO", True)
+        publish(state_file, {
+            "session": session, "pid": child.pid, "state": "connecting", "profileId": ident,
+            "profileName": str(profile.get("name", "SSTP"))[:80], "ip": "", "pppInterface": "",
+            "routeMode": route_mode, "splitRoutes": routes, "installedRoutes": [], "routeErrors": [],
+            "dnsServers": dns_servers, "dnsDomains": dns_domains, "dnsErrors": [],
+            "since": int(time.time()), "message": "",
+        })
+        publish(pid_file, child.pid)
+        time.sleep(0.7)
+        if child.poll() is not None:
+            emit(uid, session, "exit", child.returncode, "ERROR")
+            raise RuntimeError("sstpc exited during startup; see connection log")
     except Exception:
-        remove_secret(route_token)
-        route_state.unlink(missing_ok=True)
-        os.close(fd)
-        raise
-    os.close(fd)
-    pid_file.write_text(str(child.pid))
-    os.chmod(pid_file, 0o644)
-    state_file.write_text(json.dumps({"session": session, "state": "connecting", "profileId": ident, "profileName": str(profile.get("name", "SSTP"))[:80], "ip": "", "pppInterface": "", "routeMode": route_mode, "splitRoutes": routes, "installedRoutes": [], "routeErrors": [], "dnsServers": dns_servers, "dnsDomains": dns_domains, "dnsErrors": [], "since": int(time.time()), "message": ""}))
-    os.chmod(state_file, 0o644)
-    time.sleep(0.7)
-    if child.poll() is not None:
-        remove_secret(route_token)
+        # Never leave a running tunnel behind if publishing its PID failed.
+        if child is not None and child.poll() is None:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            child.wait()
         pid_file.unlink(missing_ok=True)
+        state_file.unlink(missing_ok=True)
         route_state.unlink(missing_ok=True)
-        emit(uid, session, "exit", child.returncode, "ERROR")
-        raise RuntimeError("sstpc exited during startup; see connection log")
+        remove_secret(route_token)
+        raise
+    finally:
+        os.close(fd)
     print("Connection started")
 
 

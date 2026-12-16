@@ -8,6 +8,7 @@ import subprocess
 import sys
 import syslog
 from pathlib import Path
+from vpn_session import publish, session_lock
 from vpn_events import emit
 from chap_secrets import remove_secret
 
@@ -69,30 +70,17 @@ def read_state(path):
     return value
 
 
-def update_runtime(uid, profile_id, values):
-    path = RUNTIME_DIR / (str(uid) + ".json")
+def read_runtime(uid):
+    path = RUNTIME_DIR / f"{uid}.json"
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     except FileNotFoundError:
-        log(syslog.LOG_WARNING, "runtime status file is missing for uid %d" % uid)
-        return
-    info = os.fstat(fd)
-    if info.st_uid != 0 or info.st_mode & 0o022:
-        os.close(fd)
-        raise RuntimeError("unsafe runtime status permissions")
+        return {}
     with os.fdopen(fd, "r", encoding="utf-8") as stream:
-        status = json.load(stream)
-    if status.get("profileId") != profile_id:
-        return
-    status.update(values)
-    temporary = path.with_suffix(".tmp")
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o644)
-    with os.fdopen(fd, "w", encoding="utf-8") as stream:
-        json.dump(status, stream)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temporary, path)
-    os.chmod(path, 0o644)
+        info = os.fstat(fd)
+        if info.st_uid != 0 or info.st_mode & 0o022:
+            raise RuntimeError("unsafe runtime status permissions")
+        return json.load(stream)
 
 
 def route_command(action, network, interface):
@@ -189,6 +177,11 @@ def main():
         return 0
 
     uid, profile_id = int(match.group(1)), match.group(2)
+    with session_lock(RUNTIME_DIR, uid):
+        return handle_locked(uid, profile_id, mode, interface, token)
+
+
+def handle_locked(uid, profile_id, mode, interface, token):
     state_path = STATE_DIR / (token + ".json")
     try:
         state = read_state(state_path)
@@ -197,7 +190,16 @@ def main():
     if state.get("uid") != uid or state.get("profileId") != profile_id:
         raise RuntimeError("route authorization does not match ipparam")
     session = state.get("session", "")
+    runtime = read_runtime(uid)
+    # A late hook must not modify a new connection, even for the same profile.
+    if not session or session != runtime.get("session"):
+        if mode == "down":
+            remove_secret(token)
+            state_path.unlink(missing_ok=True)
+        return 0
     if mode == "up":
+        if runtime.get("profileId") != profile_id or runtime.get("state") == "disconnected":
+            return 0
         emit(uid, session, "linkUp", interface, "OK")
         try:
             emit(uid, session, "address", ipaddress.ip_address(sys.argv[5]), "OK")
@@ -227,7 +229,7 @@ def main():
             else:
                 emit(uid, session, "dnsOk", interface, "OK")
                 emit(uid, session, "dnsCounts", len(state["dnsDomains"]), "INFO", True)
-        update_runtime(uid, profile_id, {
+        runtime.update({
             "pppInterface": interface,
             "routeMode": state.get("routeMode", "split"),
             "splitRoutes": state["routes"],
@@ -237,6 +239,7 @@ def main():
             "dnsDomains": state["dnsDomains"],
             "dnsErrors": dns_errors,
         })
+        publish(RUNTIME_DIR / f"{uid}.json", runtime)
         if state["errors"] or dns_errors:
             emit(uid, session, "partial", "", "WARN")
         else:
@@ -261,7 +264,8 @@ def main():
     dns_errors = revert_dns(state, interface)
     if dns_errors:
         emit(uid, session, "dnsCleanup", interface, "WARN")
-    update_runtime(uid, profile_id, {"pppInterface": "", "installedRoutes": [], "dnsErrors": dns_errors})
+    runtime.update({"pppInterface": "", "installedRoutes": [], "dnsErrors": dns_errors})
+    publish(RUNTIME_DIR / f"{uid}.json", runtime)
     remove_secret(token)
     state_path.unlink(missing_ok=True)
     emit(uid, session, "linkDown", interface, "INFO")

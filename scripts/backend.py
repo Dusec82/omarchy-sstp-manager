@@ -298,6 +298,22 @@ def log_failure(error):
         pass
 
 
+def active_session():
+    # An atomic file replacement can still occur between reading two files.
+    state = RUNTIME / f"{os.getuid()}.json"
+    pid_file = RUNTIME / f"{os.getuid()}.pid"
+    for _ in range(2):
+        pid = int(pid_file.read_text().strip())
+        value = json.loads(state.read_text(encoding="utf-8"))
+        if value.get("pid", pid) == pid and value.get("state") != "disconnected":
+            try:
+                os.kill(pid, 0)
+            except PermissionError:
+                pass
+            return value
+    raise ProcessLookupError("VPN session changed")
+
+
 def run():
     command = sys.argv[1] if len(sys.argv) > 1 else "list"
     if command not in ("logs", "clear-logs"):
@@ -352,15 +368,8 @@ def run():
         save_profile(target, valid_profile(source), {})
         print(json.dumps({"ok": True}))
     elif command == "status":
-        state = Path("/run/omarchy-sstp-manager") / (str(os.getuid()) + ".json")
         try:
-            value = json.loads(state.read_text(encoding="utf-8"))
-            pid_file = Path("/run/omarchy-sstp-manager") / (str(os.getuid()) + ".pid")
-            pid = int(pid_file.read_text().strip())
-            try:
-                os.kill(pid, 0)
-            except PermissionError:
-                pass
+            value = active_session()
             interface = str(value.get("pppInterface", ""))
             if re.fullmatch(r"ppp[0-9]+", interface):
                 try:
@@ -400,14 +409,8 @@ def run():
         except ProcessLookupError:
             print('{"state":"disconnected","profileId":"","ip":"","since":0,"message":""}')
     elif command == "diagnostics":
-        state = Path("/run/omarchy-sstp-manager") / (str(os.getuid()) + ".json")
-        pid_file = Path("/run/omarchy-sstp-manager") / (str(os.getuid()) + ".pid")
         try:
-            value = json.loads(state.read_text(encoding="utf-8"))
-            pid = int(pid_file.read_text(encoding="utf-8").strip())
-            os.kill(pid, 0)
-        except PermissionError:
-            pass
+            value = active_session()
         except (FileNotFoundError, ProcessLookupError, ValueError):
             raise RuntimeError("SSTP is not connected; connect a profile before checking routes")
         interface = str(value.get("pppInterface", ""))

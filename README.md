@@ -4,6 +4,8 @@ A third-party Quickshell plugin for managing `sstp-client` VPN connections from 
 
 [English](#installation) · [Русский](#установка)
 
+**0.4.1 security update.** VPN operations now use a per-user lock, including connections approved for passwordless use. Disconnect before updating, then select **Update components** to replace the system helper and PPP hooks.
+
 **0.4.0** adds a bilingual profile editor, Secret Service password storage, optional per-profile authorization and a shared status monitor. The connection log includes route and DNS events.
 
 <img src="preview.png" width="440" alt="SSTP Manager showing example profiles and split-tunnel connection details">
@@ -61,6 +63,8 @@ Each profile can optionally set **DNS servers** and **Routing domains**. Enter b
 The helper passes PPP `noauth` for client mode. This disables server authentication at the PPP layer; SSTP server identity is still checked with TLS certificates, and profile credentials still authenticate the client. `--cert-warn` weakens certificate verification. VPN passwords are stored in the user's Secret Service keyring. The backend passes the password to the helper over stdin. While connected, the privileged helper keeps the password in a root-only `/etc/ppp/chap-secrets` entry so `pppd` can authenticate without putting the password in process arguments. The managed entry is removed when PPP goes down or a test connection ends.
 
 ## Установка
+
+**Обновление безопасности 0.4.1.** Операции VPN одного пользователя выполняются по очереди, в том числе при подключении без пароля администратора. Перед обновлением отключите VPN, затем нажмите **Обновить компоненты**, чтобы заменить системный helper и сценарии PPP.
 
 В **0.4.0** появились двуязычный редактор профилей, хранение паролей через Secret Service, отдельные разрешения для каждого профиля и единый монитор состояния. Журнал показывает события маршрутизации и DNS.
 

@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 LIB = Path("/usr/lib/omarchy-sstp-manager")
 GRANTS = Path("/var/lib/omarchy-sstp-manager/approvals")
 FILES = (
+    ("helper", "scripts/vpn_session.py", LIB / "vpn_session.py", 0o644),
     ("helper", "scripts/vpn_events.py", LIB / "vpn_events.py", 0o644),
     ("helper", "scripts/chap_secrets.py", LIB / "chap_secrets.py", 0o644),
     ("helper", "scripts/privileged.py", LIB / "privileged.py", 0o755),
@@ -133,7 +134,7 @@ def uninstall():
     cache = LIB / "__pycache__"
     if cache.is_dir() and not cache.is_symlink():
         for path in cache.iterdir():
-            if re.fullmatch(r"(?:privileged|chap_secrets|vpn_events)\.cpython-[0-9]+\.pyc", path.name) and path.is_file():
+            if re.fullmatch(r"(?:privileged|chap_secrets|vpn_events|vpn_session)\.cpython-[0-9]+\.pyc", path.name) and path.is_file():
                 path.unlink()
     for path in (GRANTS, GRANTS.parent, cache, LIB):
         if not path.is_symlink() and path.is_dir() and not any(path.iterdir()):
