@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 """Root helper. Install as /usr/lib/omarchy-sstp-manager/privileged.py."""
+import hashlib
+import stat
+import tempfile
 import ipaddress
 import json
 import os
@@ -11,6 +14,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from vpn_events import emit, open_log, record
 from chap_secrets import install_secret, remove_profile_secrets, remove_secret
 
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,48}$")
@@ -84,19 +88,105 @@ def write_route_state(path, value):
     os.chmod(path, 0o600)
 
 
-def main():
+GRANTS = Path("/var/lib/omarchy-sstp-manager/approvals")
+
+
+def approve(path, digest, timestamp):
+    # The timestamp is a public UI hint. Only root can read or replace the digest.
+    with tempfile.NamedTemporaryFile(dir=GRANTS, delete=False) as stream:
+        temp = Path(stream.name)
+        stream.write(digest)
+    try:
+        os.utime(temp, ns=(timestamp, timestamp))
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def read_snapshot(user, ident):
+    uid = user.pw_uid
+    config = Path(user.pw_dir) / ".config/omarchy/sstp-manager/profiles" / (ident + ".json")
+    # Resolve the caller-controlled path with the caller's filesystem permissions.
+    os.setgroups([])
+    os.setegid(user.pw_gid)
+    os.seteuid(uid)
+    try:
+        fd_config = os.open(config, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY)
+    finally:
+        os.seteuid(0)
+        os.setegid(0)
+    st = os.fstat(fd_config)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_mode & 0o077:
+        os.close(fd_config)
+        raise RuntimeError("Profile must be owned by the caller and have mode 0600")
+    with os.fdopen(fd_config, "rb") as stream:
+        raw = stream.read(65537)
+    if len(raw) > 65536:
+        raise RuntimeError("Profile is too large")
+    # Btrfs subvolume device numbers can change across boots. Bind the
+    # approval to the caller, profile ID, file revision and exact contents.
+    fingerprint = ("sstp-v2:%d:%s:%d:%d:" % (uid, ident, st.st_ino, st.st_ctime_ns)).encode()
+    digest = hashlib.sha256(fingerprint + raw).digest()
+    return raw, digest, st.st_ctime_ns
+
+
+def read_vpn_secret(raw):
+    # Read a bounded message from the user's backend, never argv or the environment.
+    try:
+        line = sys.stdin.buffer.readline(16385)
+        if len(line) > 16384 or not line.endswith(b"\n"):
+            raise ValueError
+        packet = json.loads(line)
+        if not isinstance(packet, list) or len(packet) != 2 or not isinstance(packet[1], str):
+            raise ValueError
+    except (ValueError, UnicodeError, RecursionError):
+        raise RuntimeError("Invalid VPN credential input") from None
+    if packet[0] != hashlib.sha256(raw).hexdigest():
+        raise RuntimeError("Profile changed during connection. Try again.")
+    return packet[1]
+
+
+def filtered_output(user, session, fd):
+    # Drop privileges before consuming client diagnostics. No credential input is inherited.
+    return subprocess.Popen(
+        ["/usr/bin/python3", "-I", "/usr/lib/omarchy-sstp-manager/vpn_events.py", session],
+        stdin=subprocess.PIPE, stdout=fd, stderr=subprocess.DEVNULL, user=user.pw_uid,
+        group=user.pw_gid, extra_groups=[], start_new_session=True, cwd="/")
+
+
+def main(quick=False):
     if os.geteuid() != 0 or len(sys.argv) != 3:
         raise RuntimeError("This helper must be run through pkexec")
     uid = int(os.environ.get("PKEXEC_UID", "-1"))
     user = pwd.getpwuid(uid)
     op, ident = sys.argv[1], sys.argv[2]
-    if op not in ("connect", "disconnect", "test") or not ID_RE.fullmatch(ident):
+    operations = ("connect", "disconnect", "revoke") if quick else ("connect", "disconnect", "test", "approve")
+    if uid <= 0 or op not in operations or not ID_RE.fullmatch(ident):
         raise RuntimeError("Unsupported operation or profile id")
+    grant = GRANTS / ("%d-%s.v2" % (uid, ident))
+    if op == "revoke":
+        grant.unlink(missing_ok=True)
+        grant.with_suffix("").unlink(missing_ok=True)
+        return
+    if quick and not grant.is_file():
+        raise RuntimeError("Passwordless access has not been approved for this profile")
+    if quick or op != "disconnect":
+        raw, digest, timestamp = read_snapshot(user, ident)
+        authorized = grant.read_bytes() if quick else b""
+        if quick and not secrets.compare_digest(authorized[:32], digest):
+            raise RuntimeError("Profile changed. Approve passwordless access again")
     STATE_DIR.mkdir(mode=0o755, parents=True, exist_ok=True)
     os.chmod(STATE_DIR, 0o755)
     pid_file = STATE_DIR / (str(uid) + ".pid")
     state_file = STATE_DIR / (str(uid) + ".json")
     if op == "disconnect":
+        if quick and json.loads(state_file.read_text()).get("profileId") != ident:
+            raise RuntimeError("The active VPN does not match the approved profile")
+        try:
+            session = json.loads(state_file.read_text()).get("session", "")
+        except (OSError, ValueError):
+            session = ""
+        emit(uid, session, "disconnect")
         try:
             pid = int(pid_file.read_text().strip())
             if managed_process(pid):
@@ -107,18 +197,12 @@ def main():
         remove_profile_secrets(uid, ident)
         state_file.write_text(json.dumps({"state": "disconnected", "profileId": "", "profileName": "", "ip": "", "pppInterface": "", "splitRoutes": [], "installedRoutes": [], "routeErrors": [], "dnsServers": [], "dnsDomains": [], "dnsErrors": [], "since": 0, "message": ""}))
         os.chmod(state_file, 0o644)
+        emit(uid, session, "stopSent", "", "INFO", True)
         print("Disconnected")
         return
     if not Path("/usr/bin/pppd").is_file():
         raise RuntimeError("ppp is required; install it with: sudo pacman -S ppp")
-    config = Path(user.pw_dir) / ".config/omarchy/sstp-manager/profiles" / (ident + ".json")
-    fd_config = os.open(config, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-    st = os.fstat(fd_config)
-    if st.st_uid != uid or st.st_mode & 0o077:
-        os.close(fd_config)
-        raise RuntimeError("Profile must be owned by the caller and have mode 0600")
-    with os.fdopen(fd_config, "r", encoding="utf-8") as stream:
-        profile = json.load(stream)
+    profile = json.loads(raw)
     if not isinstance(profile, dict):
         raise RuntimeError("Invalid profile format")
     route_mode = profile.get("routeMode", "split")
@@ -130,23 +214,30 @@ def main():
         raise RuntimeError("Add at least one work network for split tunneling, or enable full-tunnel mode")
     host = str(profile.get("server", ""))
     name = str(profile.get("username", ""))
-    secret = str(profile.get("password", ""))
+    if not re.fullmatch(r"[a-f0-9]{32}", str(profile.get("secretId", ""))) or "password" in profile:
+        raise RuntimeError("Migrate the profile to Secret Service using the updated SSTP Manager")
+    secret = read_vpn_secret(raw)
     if not host or len(host) > 253 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.:%_-]*", host):
         raise RuntimeError("Invalid server")
     if not name or len(name) > 256 or any(c in name for c in "\n\r\x00"):
         raise RuntimeError("Invalid username")
     if not secret or len(secret) > 1024 or any(c in secret for c in "\n\r\x00"):
         raise RuntimeError("Password is required")
+    # Disconnect needs only the approved profile, even when the keyring is locked.
+    proof = hashlib.sha256(digest + secret.encode("utf-8")).digest()
+    if quick and not secrets.compare_digest(authorized[32:], proof):
+        raise RuntimeError("VPN password changed. Approve passwordless access again")
     if int(profile.get("port", 443)) != 443:
         raise RuntimeError("This sstpc build exposes no custom port option; use port 443")
     args = ["/usr/bin/sstpc", "--log-stderr"]
-    if profile.get("debugLogging") is True:
-        args.extend(["--log-level", "4"])
+    args.extend(["--log-level", "4" if profile.get("debugLogging") is True else "3"])
     if profile.get("tlsExt") is True:
         args.append("--tls-ext")
     if profile.get("certWarn") is True:
         args.append("--cert-warn")
     ca = str(profile.get("caCert", ""))
+    if ca and (quick or op == "approve"):
+        raise RuntimeError("Passwordless access does not support custom CA files")
     if ca:
         if not ca.startswith("/") or ".." in Path(ca).parts:
             raise RuntimeError("Invalid CA path")
@@ -171,23 +262,32 @@ def main():
     # Server identity is checked by SSTP's TLS certificate validation.
     args.append("noauth")
     if profile.get("debugLogging") is True:
-        args.append("debug")
+        args.extend(["debug", "logfd", "2"])
     args.append("nodetach")
     if route_mode == "full":
         args.append("defaultroute")
     else:
         args.append("nodefaultroute")
-    log = STATE_DIR / (str(uid) + ".log")
-    fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    os.fchown(fd, uid, user.pw_gid)
-    os.fchmod(fd, 0o600)
+    if op == "approve":
+        approve(grant, digest + proof, timestamp)
+        grant.with_suffix("").unlink(missing_ok=True)
+        return
+    session = secrets.token_hex(6)
+    fd = open_log(uid)
+    record(fd, session, "testStart" if op == "test" else "start", ident)
+    record(fd, session, "fullMode" if route_mode == "full" and op != "test" else "splitMode", "", "INFO", True)
     if op == "test":
         try:
             install_secret(route_token, name, secret)
             test_args = [arg for arg in args if arg != "defaultroute"]
             if "nodefaultroute" not in test_args:
                 test_args.append("nodefaultroute")
-            completed = subprocess.run(["/usr/bin/timeout", "12"] + test_args, stdin=subprocess.DEVNULL, stdout=fd, stderr=fd, timeout=15, check=False, start_new_session=True)
+            logger = filtered_output(user, session, fd)
+            with logger.stdin:
+                completed = subprocess.run(["/usr/bin/timeout", "12"] + test_args, stdin=subprocess.DEVNULL, stdout=logger.stdin, stderr=subprocess.STDOUT, timeout=15, check=False, start_new_session=True)
+            code = completed.returncode
+            record(fd, session, "testActive" if code == 124 else "testDone" if code == 0 else "testFail",
+                   code, "INFO" if code in (0, 124) else "ERROR")
             print("SSTP stayed active for 12 seconds; inspect the log for PPP details" if completed.returncode == 124 else "SSTP test completed" if completed.returncode == 0 else "SSTP test failed; see log")
         finally:
             remove_secret(route_token)
@@ -207,6 +307,7 @@ def main():
     route_state = ROUTE_STATE_DIR / (route_token + ".json")
     write_route_state(route_state, {
         "uid": uid,
+        "session": session,
         "profileId": ident,
         "routeMode": route_mode,
         "routes": routes,
@@ -219,7 +320,11 @@ def main():
     })
     try:
         install_secret(route_token, name, secret)
-        child = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=fd, stderr=fd, start_new_session=True, close_fds=True)
+        logger = filtered_output(user, session, fd)
+        with logger.stdin:
+            child = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=logger.stdin,
+                                     stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)
+        record(fd, session, "spawn", child.pid, "INFO", True)
     except Exception:
         remove_secret(route_token)
         route_state.unlink(missing_ok=True)
@@ -228,13 +333,14 @@ def main():
     os.close(fd)
     pid_file.write_text(str(child.pid))
     os.chmod(pid_file, 0o644)
-    state_file.write_text(json.dumps({"state": "connecting", "profileId": ident, "profileName": str(profile.get("name", "SSTP"))[:80], "ip": "", "pppInterface": "", "routeMode": route_mode, "splitRoutes": routes, "installedRoutes": [], "routeErrors": [], "dnsServers": dns_servers, "dnsDomains": dns_domains, "dnsErrors": [], "since": int(time.time()), "message": ""}))
+    state_file.write_text(json.dumps({"session": session, "state": "connecting", "profileId": ident, "profileName": str(profile.get("name", "SSTP"))[:80], "ip": "", "pppInterface": "", "routeMode": route_mode, "splitRoutes": routes, "installedRoutes": [], "routeErrors": [], "dnsServers": dns_servers, "dnsDomains": dns_domains, "dnsErrors": [], "since": int(time.time()), "message": ""}))
     os.chmod(state_file, 0o644)
     time.sleep(0.7)
     if child.poll() is not None:
         remove_secret(route_token)
         pid_file.unlink(missing_ok=True)
         route_state.unlink(missing_ok=True)
+        emit(uid, session, "exit", child.returncode, "ERROR")
         raise RuntimeError("sstpc exited during startup; see connection log")
     print("Connection started")
 

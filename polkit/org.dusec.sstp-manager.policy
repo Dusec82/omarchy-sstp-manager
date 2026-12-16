@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<policyconfig>
+  <vendor>SSTP Manager</vendor>
+  <action id="org.dusec.sstp-manager.quick">
+    <description>Use a previously approved SSTP profile</description>
+    <message>Authorization is required to use an approved SSTP profile</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/omarchy-sstp-manager/quick.py</annotate>
+  </action>
+  <action id="org.dusec.sstp-manager.approve">
+    <description>Allow passwordless VPN access for a saved SSTP profile</description>
+    <message>Allow local applications in your active session to connect and disconnect the saved SSTP profile without administrator authentication</message>
+    <message xml:lang="ru">Разрешить приложениям активного локального сеанса подключать и отключать сохранённый профиль SSTP без пароля администратора</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/omarchy-sstp-manager/privileged.py</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">approve</annotate>
+  </action>
+</policyconfig>

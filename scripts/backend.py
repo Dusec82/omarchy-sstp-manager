@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 """Unprivileged profile and status store for SSTP Manager."""
+import fcntl
+import hashlib
+import secrets
 import ipaddress
 import json
 import os
@@ -7,11 +10,14 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+from vpn_events import RUNTIME, read_log, record
 
 BASE = Path.home() / ".config/omarchy/sstp-manager"
 PROFILES = BASE / "profiles"
-LOG = BASE / "sstp-manager.log"
+LOG = RUNTIME / f"{os.getuid()}.log"
+FAILURES = Path(f"/run/user/{os.getuid()}/sstp-manager-errors.log")
 ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,48}$")
 ALLOWED = {"name", "server", "port", "username", "password", "certWarn", "saveServerRoute", "proxy", "tlsVersion", "caCert", "routeMode", "routes", "dnsServers", "dnsDomains", "pppOptions", "debugLogging", "tlsExt"}
 
@@ -113,21 +119,111 @@ def valid_profile(data):
 
 
 def write_json(path, value):
-    tmp = path.with_suffix(".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as stream:
-        json.dump(value, stream, ensure_ascii=False, indent=2)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(tmp, path)
-    os.chmod(path, 0o600)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".profile-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            os.fchmod(fd, 0o600)
+            json.dump(value, stream, ensure_ascii=False, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def profile_bytes(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY)
+    with os.fdopen(fd, "rb") as stream:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+            raise ValueError("Expected a private regular profile owned by the current user")
+        raw = stream.read(65537)
+        if len(raw) > 65536:
+            raise ValueError("Profile is too large")
+        return raw
 
 
 def read_profile(path):
-    st = path.stat()
-    if st.st_uid != os.getuid() or st.st_mode & 0o077:
-        raise ValueError("Profile permissions must be 0600 and owned by the current user")
-    return json.loads(path.read_text(encoding="utf-8"))
+    return json.loads(profile_bytes(path))
+
+
+HELPER = Path("/usr/lib/omarchy-sstp-manager/privileged.py")
+
+
+def require_secret_helper():
+    if not HELPER.is_file() or b"def read_vpn_secret(" not in HELPER.read_bytes():
+        raise RuntimeError("Update the SSTP helper first: sudo ./scripts/install.sh")
+
+
+def keyring(action, ident, ref, password=None):
+    if not isinstance(ref, str) or not re.fullmatch(r"[a-f0-9]{32}", ref):
+        raise ValueError("Invalid Secret Service reference")
+    args = ["/usr/bin/secret-tool", action]
+    if action == "store":
+        args += ["--label=SSTP Manager - " + ident]
+    args += ["application", "org.dusec.sstp-manager", "profile", ident, "entry", ref]
+    try:
+        result = subprocess.run(args, input=(password or "").encode(), capture_output=True, timeout=45)
+    except (OSError, subprocess.TimeoutExpired):
+        raise RuntimeError("Secret Service unavailable. Install libsecret and unlock your keyring.") from None
+    if result.returncode:
+        raise RuntimeError("Secret Service operation failed. Unlock your keyring or check the saved VPN password.")
+    if action == "lookup":
+        return result.stdout.decode("utf-8")
+
+
+def validate_password(password):
+    if not isinstance(password, str) or not password or len(password) > 1024 or any(c in password for c in "\x00\r\n"):
+        raise ValueError("Invalid or missing VPN password")
+    return password
+
+
+def save_profile(path, data, previous):
+    require_secret_helper()
+    old_ref = previous.get("secretId")
+    password = data.pop("password", "") or previous.get("password", "")
+    if not password and old_ref:
+        data["secretId"] = old_ref
+        write_json(path, data)
+        return
+    validate_password(password)
+    # Stage a separate entry so a failed update cannot overwrite the old secret.
+    ref = secrets.token_hex(16)
+    keyring("store", path.stem, ref, password)
+    try:
+        if keyring("lookup", path.stem, ref) != password:
+            raise RuntimeError("Secret Service verification failed. Profile unchanged.")
+        data["secretId"] = ref
+        write_json(path, data)
+    except Exception:
+        try:
+            keyring("clear", path.stem, ref)
+        except RuntimeError:
+            pass
+        raise
+    if old_ref:
+        try:
+            keyring("clear", path.stem, old_ref)
+        except RuntimeError:
+            raise RuntimeError("Profile saved, but the previous keyring entry could not be removed.") from None
+
+
+def migrate(path):
+    item = read_profile(path)
+    if not item.get("password"):
+        return False
+    save_profile(path, dict(item), item)
+    return True
+
+
+def credential_input(path):
+    require_secret_helper()
+    migrate(path)
+    raw = profile_bytes(path)
+    item = json.loads(raw)
+    password = validate_password(keyring("lookup", path.stem, item.get("secretId")))
+    # Bind the input to the exact snapshot read by the privileged process.
+    return json.dumps([hashlib.sha256(raw).hexdigest(), password]) + "\n"
 
 
 def route_lookup(address):
@@ -150,17 +246,78 @@ def route_lookup(address):
         return {"interface": "", "error": "Could not parse ip route output"}
 
 
+QUICK = Path("/usr/lib/omarchy-sstp-manager/quick.py")
+GRANTS = Path("/var/lib/omarchy-sstp-manager/approvals")
+
+
+def approved(path):
+    try:
+        grant = GRANTS / ("%d-%s.v2" % (os.getuid(), path.stem))
+        return QUICK.is_file() and grant.stat().st_mtime_ns == path.stat().st_ctime_ns
+    except OSError:
+        return False
+
+
+def clear_log(path):
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return
+    try:
+        metadata = os.fstat(fd)
+        if metadata.st_uid != os.getuid() or not stat.S_ISREG(metadata.st_mode):
+            raise PermissionError("Invalid VPN log")
+        os.ftruncate(fd, 0)
+    finally:
+        os.close(fd)
+
+
+def log_failure(error):
+    # Early failures may precede the creation of the root-managed runtime directory.
+    if len(sys.argv) < 3 or sys.argv[1] not in ("connect", "disconnect", "test"):
+        return
+    key = "operationFailed"
+    if "Secret Service" in str(error):
+        key = "keyring"
+    elif "Approve passwordless" in str(error):
+        key = "reapprove"
+    elif isinstance(error, subprocess.TimeoutExpired):
+        key = "timeout"
+    elif "sstpc exited during startup" in str(error):
+        return  # The helper already recorded the exact exit code.
+    try:
+        fd = os.open(FAILURES, os.O_APPEND | os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        try:
+            if os.fstat(fd).st_size > 262144:
+                os.ftruncate(fd, 0)
+            ident = sys.argv[2] if ID_RE.fullmatch(sys.argv[2]) else ""
+            record(fd, secrets.token_hex(6), key, ident, "ERROR")
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
 def run():
-    ensure_dirs()
     command = sys.argv[1] if len(sys.argv) > 1 else "list"
-    if command == "list":
+    if command not in ("logs", "clear-logs"):
+        ensure_dirs()
+    if command in ("save", "duplicate", "delete", "migrate", "connect", "test", "approve"):
+        lock = (BASE / ".profiles.lock").open("a")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    if command == "migrate":
+        count = sum(migrate(profile_path(p.stem)) for p in PROFILES.glob("*.json"))
+        print(json.dumps({"migrated": count}))
+    elif command == "list":
         rows = []
         for path in sorted(PROFILES.glob("*.json")):
             try:
                 item = read_profile(path)
                 item["id"] = path.stem
-                item["password"] = ""  # Never return saved secrets to QML.
-                item["hasPassword"] = bool(read_profile(path).get("password"))
+                item["hasPassword"] = bool(item.pop("password", "") or item.get("secretId"))
+                item.pop("secretId", None)
+                item["quick"] = approved(path)
+                item["quickAvailable"] = QUICK.is_file()
                 rows.append(item)
             except Exception:
                 continue
@@ -172,19 +329,27 @@ def run():
         ident = str(payload.get("id", ""))
         data = valid_profile(payload.get("profile", {}))
         target = profile_path(ident)
-        if not data.get("password") and target.exists():
-            previous = read_profile(target)
-            data["password"] = previous.get("password", "")
-        write_json(target, data)
+        previous = read_profile(target) if target.exists() else {}
+        save_profile(target, data, previous)
         print(json.dumps({"ok": True}))
     elif command == "delete":
-        profile_path(sys.argv[2]).unlink(missing_ok=True)
+        path = profile_path(sys.argv[2])
+        if path.exists():
+            ref = read_profile(path).get("secretId")
+            if ref:
+                keyring("clear", path.stem, ref)
+            path.unlink()
         print(json.dumps({"ok": True}))
     elif command == "duplicate":
-        source = read_profile(profile_path(sys.argv[2]))
-        ident = sys.argv[3]
-        source["name"] = str(source.get("name", "Profile")) + " copy"
-        write_json(profile_path(ident), valid_profile(source))
+        original = profile_path(sys.argv[2])
+        target = profile_path(sys.argv[3])
+        if target.exists():
+            raise ValueError("Profile already exists")
+        source = read_profile(original)
+        if source.get("secretId"):
+            source["password"] = keyring("lookup", original.stem, source["secretId"])
+        source["name"] = str(source.get("name", "Profile"))[:75] + " copy"
+        save_profile(target, valid_profile(source), {})
         print(json.dumps({"ok": True}))
     elif command == "status":
         state = Path("/run/omarchy-sstp-manager") / (str(os.getuid()) + ".json")
@@ -207,6 +372,13 @@ def run():
                             if addr.get("family") == "inet":
                                 value["ip"] = addr.get("local", "")
                                 value["state"] = "connected"
+                                stats = Path("/sys/class/net") / interface / "statistics"
+                                for direction in ("rx", "tx"):
+                                    try:
+                                        value[direction + "Bytes"] = int((stats / (direction + "_bytes")).read_text())
+                                    except (OSError, ValueError):
+                                        # The interface can disappear during disconnect.
+                                        pass
                                 break
                 except Exception:
                     pass
@@ -271,31 +443,22 @@ def run():
         }
         print(json.dumps(value))
     elif command == "logs":
-        try:
-            log_path = Path("/run/omarchy-sstp-manager") / (str(os.getuid()) + ".log")
-            print("".join(log_path.read_text(encoding="utf-8", errors="replace").splitlines(True)[-100:]))
-        except FileNotFoundError:
-            print("No connection log yet.")
+        rows = read_log(LOG) + read_log(FAILURES)
+        print(json.dumps(sorted(rows, key=lambda row: row["time"])[-300:]))
     elif command == "clear-logs":
-        log_path = Path("/run/omarchy-sstp-manager") / (str(os.getuid()) + ".log")
-        try:
-            fd = os.open(log_path, os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0))
-        except FileNotFoundError:
-            print(json.dumps({"ok": True}))
-        else:
-            try:
-                metadata = os.fstat(fd)
-                if metadata.st_uid != os.getuid() or not stat.S_ISREG(metadata.st_mode):
-                    raise PermissionError("Connection log is not a regular file owned by this user")
-                os.ftruncate(fd, 0)
-            finally:
-                os.close(fd)
-            print(json.dumps({"ok": True}))
-    elif command == "connect" or command == "disconnect" or command == "test":
+        for log_path in (LOG, FAILURES):
+            clear_log(log_path)
+        print(json.dumps({"ok": True}))
+    elif command in ("connect", "disconnect", "test", "approve", "revoke"):
         ident = sys.argv[2] if len(sys.argv) > 2 else ""
-        profile_path(ident)
-        helper = "/usr/lib/omarchy-sstp-manager/privileged.py"
-        result = subprocess.run(["pkexec", helper, command, ident], text=True, capture_output=True, timeout=45)
+        path = profile_path(ident)
+        payload = credential_input(path) if command in ("connect", "test", "approve") else ""
+        helper = str(HELPER)
+        if command == "revoke" or (command in ("connect", "disconnect") and approved(path)):
+            helper = str(QUICK)
+        if command in ("approve", "revoke") and not QUICK.is_file():
+            raise RuntimeError("Run sudo ./scripts/install.sh from the updated plugin directory first")
+        result = subprocess.run(["/usr/bin/pkexec", "--disable-internal-agent", helper, command, ident], input=payload, text=True, capture_output=True, timeout=45)
         if result.stdout:
             print(result.stdout.strip())
         if result.returncode:
@@ -308,5 +471,6 @@ if __name__ == "__main__":
     try:
         run()
     except Exception as error:
+        log_failure(error)
         print(json.dumps({"error": str(error)}), file=sys.stderr)
         sys.exit(1)

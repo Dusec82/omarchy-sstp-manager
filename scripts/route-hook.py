@@ -8,6 +8,7 @@ import subprocess
 import sys
 import syslog
 from pathlib import Path
+from vpn_events import emit
 from chap_secrets import remove_secret
 
 STATE_DIR = Path("/run/omarchy-sstp-manager/routes")
@@ -195,7 +196,13 @@ def main():
         return 0
     if state.get("uid") != uid or state.get("profileId") != profile_id:
         raise RuntimeError("route authorization does not match ipparam")
+    session = state.get("session", "")
     if mode == "up":
+        emit(uid, session, "linkUp", interface, "OK")
+        try:
+            emit(uid, session, "address", ipaddress.ip_address(sys.argv[5]), "OK")
+        except ValueError:
+            pass
         state["interface"] = interface
         state["installed"] = []
         state["errors"] = []
@@ -205,12 +212,21 @@ def main():
             if result.returncode == 0:
                 state["installed"].append(network)
                 atomic_write(state_path, state)
+                emit(uid, session, "routeAdded", network, "OK")
                 log(syslog.LOG_INFO, "added %s dev %s" % (network, interface))
             else:
                 detail = (result.stderr or result.stdout).strip()[:240]
                 state["errors"].append("%s: %s" % (network, detail))
                 atomic_write(state_path, state)
+                emit(uid, session, "routeFail", network, "ERROR")
                 log(syslog.LOG_ERR, "could not add %s dev %s: %s" % (network, interface, detail))
+        dns_errors = apply_dns(state, interface)
+        if state["dnsServers"]:
+            if dns_errors:
+                emit(uid, session, "dnsDomainFail" if dns_errors[0].startswith("DNS routing") else "dnsFail", interface, "ERROR")
+            else:
+                emit(uid, session, "dnsOk", interface, "OK")
+                emit(uid, session, "dnsCounts", len(state["dnsDomains"]), "INFO", True)
         update_runtime(uid, profile_id, {
             "pppInterface": interface,
             "routeMode": state.get("routeMode", "split"),
@@ -219,8 +235,12 @@ def main():
             "routeErrors": state["errors"],
             "dnsServers": state["dnsServers"],
             "dnsDomains": state["dnsDomains"],
-            "dnsErrors": apply_dns(state, interface),
+            "dnsErrors": dns_errors,
         })
+        if state["errors"] or dns_errors:
+            emit(uid, session, "partial", "", "WARN")
+        else:
+            emit(uid, session, "connected", "", "OK")
         return 0
 
     state_interface = state.get("interface", "")
@@ -229,14 +249,22 @@ def main():
     for network in state.get("installed", []):
         result = route_command("del", network, interface)
         if result.returncode == 0:
+            emit(uid, session, "routeRemoved", network, "OK", True)
             log(syslog.LOG_INFO, "removed %s dev %s" % (network, interface))
         else:
             detail = (result.stderr or result.stdout).strip()[:240]
+            if not (Path("/sys/class/net") / interface).exists():
+                emit(uid, session, "linkGone", interface, "INFO", True)
+                continue
+            emit(uid, session, "removeFail", network, "WARN")
             log(syslog.LOG_WARNING, "could not remove %s dev %s: %s" % (network, interface, detail))
     dns_errors = revert_dns(state, interface)
+    if dns_errors:
+        emit(uid, session, "dnsCleanup", interface, "WARN")
     update_runtime(uid, profile_id, {"pppInterface": "", "installedRoutes": [], "dnsErrors": dns_errors})
     remove_secret(token)
     state_path.unlink(missing_ok=True)
+    emit(uid, session, "linkDown", interface, "INFO")
     return 0
 
 

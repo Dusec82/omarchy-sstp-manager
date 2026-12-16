@@ -93,7 +93,7 @@ def remove_secret(token):
 
 
 def remove_profile_secrets(uid, profile_id):
-    prefix = "sstpm-%d-%s-" % (uid, profile_id)
+    marker = re.compile(re.escape(MARKER + "sstpm-%d-%s-" % (uid, profile_id)) + r"[a-f0-9]{24}")
     LOCK.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
     lock_fd = os.open(LOCK, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
@@ -106,7 +106,7 @@ def remove_profile_secrets(uid, profile_id):
         result = []
         skip_record = False
         for line in lines:
-            if line.startswith(MARKER) and line[len(MARKER):].startswith(prefix):
+            if marker.fullmatch(line):
                 skip_record = True
                 continue
             if skip_record:

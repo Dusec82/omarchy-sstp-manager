@@ -1,5 +1,5 @@
 import QtQuick
-import QtQuick.Controls
+import QtQuick.Controls.Basic as C
 import QtQuick.Layouts
 import Quickshell
 import Quickshell.Io
@@ -16,176 +16,251 @@ Panel {
   property string omarchyPath: ""
   property var shell: null
   property var profiles: []
-  property var activeStatus: ({ state: "disconnected", profileId: "", ip: "", pppInterface: "", since: 0, message: "" })
-  property string selectedId: ""
-  property bool editing: false
-  property bool busy: false
-  property bool workerPending: false
+  // The built-in bar injects its scoped shell through bar, the standalone panel directly.
+  readonly property var pluginShell: shell || (bar ? bar.shell : null)
+  readonly property var monitor: pluginShell ? pluginShell.serviceFor("org.dusec.sstp-manager") : null
+  readonly property bool monitorReady: !!monitor && !!monitor.vpnStatus
+  readonly property var activeStatus: monitorReady ? monitor.vpnStatus : ({state: "disconnected"})
+  onMonitorReadyChanged: if (monitorReady) console.debug("SSTP Manager: shared status ready", shell ? "panel" : "bar")
+  property bool wasConnecting: false
+  property string previousProfile: ""
+  onActiveStatusChanged: {
+    if (!monitorReady) return
+    if (activeStatus.state !== "connected" || activeStatus.profileId !== previousProfile) {
+      report = null
+      details = false
+    }
+    previousProfile = activeStatus.profileId || ""
+    if (operation === "connect" || operation === "disconnect") return
+    if ((startingId || wasConnecting) && activeStatus.state === "disconnected") {
+      failed = true
+      message = trCatalog.t("connectFailed")
+    }
+    startingId = ""
+    wasConnecting = activeStatus.state === "connecting"
+  }
+  property var draft: null
+  property string menuId: ""
+  property bool confirming: false
+  property bool settings: false
+  property var systemInfo: null
+  property string setupError: ""
+  property string setupAction: ""
+  readonly property bool modifying: setupAction === "install" || setupAction === "uninstall"
+  readonly property bool needsSetup: (systemInfo && systemInfo.needsSetup) || !!setupError
+  property bool details: false
   property bool showLog: false
-  property bool fullRouteDraft: false
-  property string logText: ""
-  property var routeTokens: []
-  property string routeInput: ""
-  property string dnsServerInput: ""
-  property string dnsDomainInput: ""
-  property var routeDiagnostics: ({})
-  property bool routeDiagnosticsReady: false
+  property var logRows: []
+  property string logJson: ""
+  property bool listPending: false
+  property var queuedAction: null
+  property int nowSeconds: Math.floor(Date.now() / 1000)
+  Timer {
+    running: root.opened && root.connected
+    interval: 1000
+    repeat: true
+    triggeredOnStart: true
+    onTriggered: root.nowSeconds = Math.floor(Date.now() / 1000)
+  }
+  property var report: null
   property string message: ""
-  property string currentOperation: ""
+  property bool failed: false
+  property string operation: ""
   property string pendingInput: ""
-  property var draft: ({ id: "", name: "", server: "", port: 443, username: "", password: "", certWarn: false, saveServerRoute: true, proxy: "", tlsVersion: "default", caCert: "", routeMode: "split", routes: [], dnsServers: [], dnsDomains: [], pppOptions: ["require-mschap-v2", "refuse-eap", "usepeerdns", "noauth"], debugLogging: false, tlsExt: false })
-  readonly property string pluginDir: Quickshell.env("HOME") + "/.config/omarchy/plugins/" + String(manifest.id || "org.dusec.sstp-manager")
-  readonly property color dim: Qt.darker(barForeground, 1.6)
-  readonly property string dnsText: activeStatus.dns && activeStatus.dns.length > 0 ? " · DNS " + activeStatus.dns.join(", ") : ""
+  property string startingId: ""
+  readonly property bool connected: activeStatus.state === "connected"
+  readonly property bool connecting: activeStatus.state === "connecting" || startingId !== ""
+  readonly property bool activeVpn: connected || connecting
+  readonly property string activeId: startingId || activeStatus.profileId || ""
+  readonly property bool busy: !!queuedAction || (operation !== "" && operation !== "logs")
+  readonly property string pluginDir: Quickshell.env("HOME") + "/.config/omarchy/plugins/" + String(manifest.id || moduleName)
+  readonly property color ink: Commons.Color.popups.text
+  readonly property color accentInk: Commons.Color.accent
+  readonly property color muted: Qt.alpha(ink, 0.7)
   implicitWidth: barButton.implicitWidth
   implicitHeight: barButton.implicitHeight
+  Commons.Translations { id: trCatalog; directory: Qt.resolvedUrl("i18n") }
 
-  function run(command, args, input) {
-    if (workerPending) return
-    workerPending = true
-    busy = command !== "status" && command !== "logs" && command !== "list"
-    currentOperation = command
-    pendingInput = input || ""
-    worker.command = ["python3", pluginDir + "/scripts/backend.py", command].concat(args || [])
+  function setup(action) {
+    if (setupAction || (action !== "check" && (activeVpn || busy))) return
+    setupAction = action
+    setupError = ""
+    if (action === "check") {
+      installer.command = ["/bin/sh", pluginDir + "/scripts/check.sh"]
+    } else {
+      showLog = false
+      menuId = ""
+      installer.command = ["/usr/bin/pkexec", "--disable-internal-agent", "/usr/bin/python3", "-I", pluginDir + "/scripts/setup.py", action]
+    }
+    installer.running = true
+  }
+  Process {
+    id: installer
+    stdout: StdioCollector { id: setupOutput; waitForEnd: true }
+    stderr: StdioCollector { id: setupErrors; waitForEnd: true }
+    onExited: function(code) {
+      var action = root.setupAction
+      root.setupAction = ""
+      if (action === "check") {
+        try {
+          if (code !== 0) throw new Error()
+          root.systemInfo = JSON.parse(setupOutput.text)
+        } catch (_) {
+          root.systemInfo = null
+          root.setupError = code === 42 ? trCatalog.t("noPython") : String(setupErrors.text).trim().slice(-300) || trCatalog.t("error")
+        }
+        return
+      }
+      root.failed = code !== 0
+      root.message = root.failed ? String(setupErrors.text).trim().slice(-300) || trCatalog.t("error")
+                                 : trCatalog.t(action === "install" ? "setupDone" : "removed")
+      root.setup("check")
+      root.run("list")
+    }
+  }
+  function edit(item) {
+    menuId = ""
+    message = ""
+    settings = false
+    showLog = false
+    draft = item || {pppOptions: ["require-mschap-v2", "refuse-eap", "usepeerdns", "noauth"]}
+  }
+  function resumeWorker() {
+    if (operation) return
+    if (queuedAction) {
+      var action = queuedAction
+      queuedAction = null
+      run(action.cmd, action.args, action.data)
+    } else if (listPending) {
+      run("list")
+    }
+  }
+  function run(cmd, args, data) {
+    // Reading the log must not disable controls or swallow a click.
+    if (operation || queuedAction) {
+      if (cmd === "list") listPending = true
+      else if (!busy && cmd !== "logs") queuedAction = {cmd: cmd, args: args, data: data}
+      return
+    }
+    if (cmd === "list") listPending = false
+    if (cmd !== "logs" && cmd !== "list") {
+      message = ""
+      failed = false
+    }
+    if (cmd === "connect") startingId = args[0]
+    if (cmd === "disconnect" || cmd === "connect") report = null
+    operation = cmd
+    pendingInput = data || ""
+    worker.command = ["python3", pluginDir + "/scripts/backend.py", cmd].concat(args || [])
     worker.running = true
   }
-  function refresh() { run("list", []) }
-  function editProfile(item) {
-    draft = JSON.parse(JSON.stringify(item))
-    draft.password = ""
-    draft.routes = draft.routes || []
-    fullRouteDraft = draft.routeMode === "full"
-    routeTokens = draft.routes.slice()
-    routeInput = ""
-    dnsServerInput = (draft.dnsServers || []).join(", ")
-    dnsDomainInput = (draft.dnsDomains || []).join(", ")
-    routeDiagnosticsReady = false
-    selectedId = item.id
-    editing = true
-    message = ""
+  function copyValue(value) {
+    Quickshell.execDetached(["wl-copy", "--", value])
+    failed = false
+    message = trCatalog.t("copied")
   }
-  function newProfile() {
-    draft = ({ id: "", name: "", server: "", port: 443, username: "", password: "", certWarn: false, saveServerRoute: true, proxy: "", tlsVersion: "default", caCert: "", routeMode: "split", routes: [], dnsServers: [], dnsDomains: [], pppOptions: ["require-mschap-v2", "refuse-eap", "usepeerdns", "noauth"], debugLogging: false, tlsExt: false })
-    selectedId = ""
-    editing = true
-    fullRouteDraft = false
-    routeTokens = []
-    routeInput = ""
-    dnsServerInput = ""
-    dnsDomainInput = ""
-    routeDiagnosticsReady = false
-  }
-  function addRoutes() {
-    var next = routeTokens.slice()
-    var values = routeInput.split(",")
-    for (var i = 0; i < values.length; i++) {
-      var value = values[i].trim()
-      if (!value || next.indexOf(value) >= 0) continue
-      if (next.length >= 32) {
-        message = "A profile can contain at most 32 work networks"
-        break
-      }
-      next.push(value)
+  onMenuIdChanged: confirming = false
+  onOpenedChanged: {
+    if (opened) {
+      setup("check")
+      run("list")
+    } else {
+      menuId = ""
+      settings = false
+      showLog = false
+      report = null
+      draft = null
+      message = ""
     }
-    routeTokens = next
-    routeInput = ""
-    routeDiagnosticsReady = false
   }
-  function removeRoute(index) {
-    var next = routeTokens.slice()
-    if (index >= 0 && index < next.length) next.splice(index, 1)
-    routeTokens = next
-    routeDiagnosticsReady = false
-  }
-  function saveProfile() {
-    var id = selectedId || "p" + Date.now().toString(36)
-    draft.id = id
-    draft.port = 443
-    draft.routeMode = fullRouteDraft ? "full" : "split"
-    draft.routes = routeTokens.slice()
-    draft.dnsServers = dnsServerInput.split(",").map(function(item) { return item.trim() }).filter(function(item) { return item !== "" })
-    draft.dnsDomains = dnsDomainInput.split(",").map(function(item) { return item.trim() }).filter(function(item) { return item !== "" })
-    run("save", [], JSON.stringify({ id: id, profile: draft }) + "\n")
-  }
-  function connectProfile(id) { selectedId = id; routeDiagnosticsReady = false; run("connect", [id]) }
-  function loadLog() { run("logs", []) }
-  function clearLog() {
-    if (workerPending || busy) return
-    logText = ""
-    run("clear-logs", [])
-  }
-  function activateOperation(cmd, id) {
-    if (cmd === "disconnect") {
-      routeDiagnosticsReady = false
-      routeDiagnostics = ({})
-    }
-    run(cmd, [id])
-  }
-  Component.onCompleted: refresh()
-
   Process {
     id: worker
-    command: []
     stdinEnabled: true
-    stdout: StdioCollector { id: workerOut; waitForEnd: true }
-    stderr: StdioCollector { id: workerErr; waitForEnd: true }
+    stdout: StdioCollector { id: output; waitForEnd: true }
+    stderr: StdioCollector { id: errors; waitForEnd: true }
     onStarted: {
-      if (root.currentOperation === "save") {
+      if (root.operation === "save") {
         write(root.pendingInput)
         root.pendingInput = ""
       }
     }
     onExited: function(code) {
-      var output = String(workerOut.text || "").trim()
-      var errorText = String(workerErr.text || "").trim()
-      root.workerPending = false
-      root.busy = false
+      var cmd = root.operation
+      var result = String(output.text || "").trim()
+      var error = String(errors.text || "").trim()
+      root.operation = ""
+      if (root.queuedAction || root.listPending) Qt.callLater(root.resumeWorker)
+      root.pendingInput = ""
       if (code !== 0) {
-        try { var e = JSON.parse(errorText); root.message = e.error || errorText }
-        catch (_) { root.message = errorText || "Operation failed" }
-      } else if (root.currentOperation === "list") {
-        try { root.profiles = JSON.parse(output || "[]") } catch (_) { root.message = "Could not read profiles" }
-      } else if (root.currentOperation === "status") {
-        try {
-          root.activeStatus = JSON.parse(output)
-          if (root.activeStatus.state !== "connected") {
-            root.routeDiagnosticsReady = false
-            root.routeDiagnostics = ({})
-          }
-        } catch (_) {}
-      } else if (root.currentOperation === "diagnostics") {
-        try { root.routeDiagnostics = JSON.parse(output); root.routeDiagnosticsReady = true } catch (_) { root.message = "Could not read route diagnostics" }
-      } else if (root.currentOperation === "logs") root.logText = output
-      else if (root.currentOperation === "clear-logs") { root.logText = ""; root.message = "" }
-      else {
-        root.message = ""
-        if (root.currentOperation === "save" || root.currentOperation === "delete" || root.currentOperation === "duplicate") {
-          root.editing = false
-          root.refresh()
-        }
+        if (cmd === "connect") root.startingId = ""
+        try { error = JSON.parse(error).error || error } catch (_) {}
+        root.failed = true
+        root.message = error.startsWith("Secret Service operation failed") ? trCatalog.t("keyringFailed")
+          : error.startsWith("Secret Service unavailable") ? trCatalog.t("keyringUnavailable")
+          : error || trCatalog.t("error")
+        return
       }
-      if (root.currentOperation === "connect" || root.currentOperation === "disconnect") statusTimer.restart()
+      try {
+        if (cmd === "list") {
+          root.profiles = JSON.parse(result)
+          if (root.monitor) root.monitor.refresh(false)
+        } else if (cmd === "logs" || cmd === "clear-logs") {
+          var json = cmd === "logs" ? result : "[]"
+          if (root.logJson !== json) {
+            root.logRows = JSON.parse(json)
+            root.logJson = json
+          }
+        }
+        else if (cmd === "diagnostics") root.report = JSON.parse(result)
+        else if (cmd === "test") {
+          root.failed = /failed/i.test(result)
+          root.message = result
+        } else if (cmd === "connect" || cmd === "disconnect") {
+          if (cmd === "disconnect") {
+            root.wasConnecting = false
+            root.startingId = ""
+          }
+          if (root.monitor) root.monitor.refresh(true)
+        } else {
+          root.draft = null
+          root.menuId = ""
+          root.run("list")
+        }
+      } catch (_) {
+        root.failed = true
+        root.message = trCatalog.t("error")
+      }
     }
   }
-  Timer { id: statusTimer; interval: 1200; repeat: false; onTriggered: root.run("status", []) }
-  Timer { interval: 5000; repeat: true; running: true; onTriggered: root.run("status", []) }
-  Timer { interval: 2500; repeat: true; running: root.opened && root.showLog; onTriggered: root.loadLog() }
+  Timer { interval: 2500; repeat: true; running: root.opened && root.showLog; onTriggered: root.run("logs") }
 
   BarIconButton {
     id: barButton
-    iconComponent: vpnIcon
-    active: root.activeStatus.state === "connected"
-    activeColor: Commons.Color.accent
+    text: root.connected ? "󰌾" : "󰌿"
+    active: root.activeVpn
+    activeColor: root.accentInk
     foreground: root.barForeground
-    tooltipText: root.activeStatus.state === "connected" ? Backend.safeDisplay(root.activeStatus.profileName || "SSTP", 80) + (root.activeStatus.ip ? " · " + root.activeStatus.ip : "") : "SSTP VPN"
+    tooltipText: root.connected ? Backend.safeDisplay(root.activeStatus.profileName, 80) + " · " + (root.activeStatus.ip || "") : trCatalog.t(root.connecting ? "connecting" : "offline")
     onPressed: function(buttonCode) { if (buttonCode === Qt.LeftButton) root.toggle() }
   }
 
-  Component {
-    id: vpnIcon
-    Item {
-      Image { anchors.fill: parent; source: root.activeStatus.state === "connected" ? Qt.resolvedUrl("icons/vpn-connected.svg") : Qt.resolvedUrl("icons/vpn-disconnected.svg"); fillMode: Image.PreserveAspectFit }
-    }
+  component Divider: Rectangle {
+    Layout.fillWidth: true
+    implicitHeight: 1
+    color: Qt.alpha(Commons.Color.popups.text, 0.15)
+  }
+  component Datum: RowLayout {
+    id: datum
+    required property string label
+    required property string value
+    Layout.fillWidth: true
+    VpnText { text: datum.label; color: root.muted }
+    VpnText { Layout.fillWidth: true; Layout.minimumWidth: 0; horizontalAlignment: Text.AlignRight; text: datum.value }
+  }
+  component ActionRow: VpnButton {
+    Layout.fillWidth: true
+    Layout.minimumWidth: 0
+    alignLeft: true
   }
 
   KeyboardPanel {
@@ -194,292 +269,291 @@ Panel {
     owner: root
     bar: root.bar
     open: root.opened
-    contentWidth: popup.fittedContentWidth(Style.space(430))
-    contentHeight: popup.fittedContentHeight(popup.loadedContentHeight, Style.space(700))
+    contentWidth: popup.fittedContentWidth(Style.space(420))
+    contentHeight: popup.fittedContentHeight(popup.loadedContentHeight, Style.space(640))
     content: PanelKeyCatcher {
       anchors.fill: parent
-      implicitHeight: contentColumn.implicitHeight + Style.space(24)
-      ScrollView {
-        id: panelScroll
+      blocked: true
+      implicitHeight: body.implicitHeight + Style.space(24)
+      Keys.onEscapePressed: {
+        if (root.menuId) root.menuId = ""
+        else if (root.draft) root.draft = null
+        else root.close()
+      }
+      C.ScrollView {
+        id: scroll
         anchors.fill: parent
         clip: true
-        ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
-        ScrollBar.vertical.policy: contentColumn.implicitHeight > height ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff
-
+        contentWidth: availableWidth
+        contentHeight: body.implicitHeight + Style.space(24)
+        C.ScrollBar.horizontal.policy: C.ScrollBar.AlwaysOff
         ColumnLayout {
-          id: contentColumn
+          id: body
           x: Style.space(12)
           y: Style.space(12)
-          width: Math.max(0, panelScroll.availableWidth - Style.space(24))
-          spacing: Style.space(8)
-
-          RowLayout {
+          width: Math.max(0, scroll.availableWidth - Style.space(24))
+          spacing: Style.space(7)
+          Loader {
             Layout.fillWidth: true
             Layout.minimumWidth: 0
-            Text { text: "SSTP Manager"; textFormat: Text.PlainText; color: root.barForeground; font.pixelSize: 18; font.bold: true; Layout.fillWidth: true }
-            Button { text: "+ Add"; enabled: !root.busy; onClicked: root.newProfile() }
+            active: !!root.draft
+            visible: active
+            onActiveChanged: scroll.contentItem.contentY = 0
+            sourceComponent: ProfileEditor {
+              profile: root.draft || ({})
+              strings: trCatalog
+              busy: root.busy
+              canTest: !root.activeVpn
+              onResetScroll: scroll.contentItem.contentY = 0
+              onCancelled: { root.draft = null; root.message = "" }
+              onTestRequested: root.run("test", [profile.id])
+              onSaveRequested: data => root.run("save", [], JSON.stringify({id: data.id, profile: data}) + "\n")
+            }
           }
-        Text {
-          Layout.fillWidth: true
-          Layout.minimumWidth: 0
-          textFormat: Text.PlainText
-          color: root.activeStatus.state === "connected" ? Commons.Color.accent : root.dim
-          text: root.activeStatus.state === "connected" ? "Connected · " + (root.activeStatus.profileName || "") + (root.activeStatus.ip ? " · " + root.activeStatus.ip : "") + (root.activeStatus.pppInterface ? " · " + root.activeStatus.pppInterface : "") + root.dnsText + " · " + Backend.elapsedSince(root.activeStatus.since) : root.activeStatus.state === "connecting" ? "Connecting…" : root.activeStatus.state === "error" ? (root.activeStatus.message || "Connection error") : "Disconnected"
-          wrapMode: Text.Wrap
-        }
-        Text {
-          visible: root.activeStatus.state === "connected" && (root.activeStatus.dnsErrors || []).length > 0
-          Layout.fillWidth: true
-          Layout.minimumWidth: 0
-          textFormat: Text.PlainText
-          color: Commons.Color.urgent
-          wrapMode: Text.Wrap
-          text: "VPN DNS setup failed: " + (root.activeStatus.dnsErrors || []).join("; ")
-        }
-        Button {
-          Layout.minimumWidth: 0
-          visible: root.activeStatus.state === "connected" || root.activeStatus.state === "connecting"
-          enabled: !root.busy && !root.workerPending
-          text: "Disconnect active profile"
-          onClicked: root.activateOperation("disconnect", String(root.activeStatus.profileId || "active"))
-        }
-        Button {
-          visible: root.activeStatus.state === "connected"
-          enabled: !root.busy && !root.workerPending
-          text: "Check routes"
-          onClicked: { root.message = ""; root.routeDiagnosticsReady = false; root.run("diagnostics", []) }
-        }
-        Rectangle {
-          visible: root.routeDiagnosticsReady
-          Layout.fillWidth: true
-          Layout.minimumWidth: 0
-          implicitHeight: diagnosticsColumn.implicitHeight + Style.space(16)
-          radius: Style.cornerRadius
-          color: Qt.darker(root.barForeground, 1.9)
           ColumnLayout {
-            id: diagnosticsColumn
-            anchors.fill: parent
-            anchors.margins: Style.space(8)
-            spacing: Style.space(4)
-            Text {
+            visible: !root.draft
+            Layout.fillWidth: true
+            Layout.minimumWidth: 0
+            spacing: Style.space(6)
+            RowLayout {
               Layout.fillWidth: true
-              textFormat: Text.PlainText
-              color: root.barForeground
-              font.bold: true
-              text: "Route check · " + String(root.routeDiagnostics.pppInterface || "")
-            }
-            Text {
-              Layout.fillWidth: true
-              Layout.minimumWidth: 0
-              textFormat: Text.PlainText
-              wrapMode: Text.Wrap
-              color: root.routeDiagnostics.internetOk ? Commons.Color.accent : Commons.Color.urgent
-              text: "Internet destination 1.1.1.1 → " + (root.routeDiagnostics.internetInterface || "no route") + (root.routeDiagnostics.internetExpectedOnVpn ? " (VPN expected)" : " (normal route expected)")
-            }
-            Repeater {
-              model: root.routeDiagnostics.routes || []
-              delegate: Text {
-                required property var modelData
+              VpnText {
+                text: root.connected ? "󰌾" : "󰌿"
+                color: root.activeVpn ? root.accentInk : root.muted
+                font.pixelSize: Style.font.displayLarge
+              }
+              ColumnLayout {
                 Layout.fillWidth: true
                 Layout.minimumWidth: 0
-                textFormat: Text.PlainText
-                wrapMode: Text.Wrap
-                color: modelData.ok && modelData.installed ? Commons.Color.accent : Commons.Color.urgent
-                text: modelData.network + " → " + (modelData.interface || "no route") + (modelData.installed ? " · installed" : " · missing")
-              }
-            }
-            Repeater {
-              model: root.routeDiagnostics.routeErrors || []
-              delegate: Text {
-                required property string modelData
-                Layout.fillWidth: true
-                Layout.minimumWidth: 0
-                textFormat: Text.PlainText
-                wrapMode: Text.Wrap
-                color: Commons.Color.urgent
-                text: modelData
-              }
-            }
-          }
-        }
-        Text { Layout.fillWidth: true; Layout.minimumWidth: 0; visible: root.message !== ""; textFormat: Text.PlainText; color: Commons.Color.urgent; text: root.message; wrapMode: Text.Wrap }
-
-        ColumnLayout {
-          Layout.fillWidth: true
-          Layout.minimumWidth: 0
-          visible: !root.editing
-          Repeater {
-            model: root.profiles
-            delegate: Rectangle {
-              required property var modelData
-              Layout.fillWidth: true
-              implicitHeight: row.implicitHeight + Style.space(12)
-              radius: Style.cornerRadius
-              color: Qt.darker(root.barForeground, 1.9)
-              RowLayout {
-                id: row
-                Layout.minimumWidth: 0
-                anchors.fill: parent
-                anchors.margins: Style.space(6)
-                ColumnLayout {
+                spacing: Style.space(3)
+                VpnText { text: "SSTP Manager"; font.bold: true; font.pixelSize: Style.font.heading }
+                VpnText {
                   Layout.fillWidth: true
                   Layout.minimumWidth: 0
-                  Text { Layout.fillWidth: true; Layout.minimumWidth: 0; textFormat: Text.PlainText; text: modelData.name; elide: Text.ElideRight; color: root.barForeground; font.bold: true }
-                  Text { Layout.fillWidth: true; Layout.minimumWidth: 0; textFormat: Text.PlainText; text: modelData.server + ":" + modelData.port; elide: Text.ElideRight; color: root.dim; font.pixelSize: 12 }
-                }
-                Button { text: root.activeStatus.profileId === modelData.id && (root.activeStatus.state === "connected" || root.activeStatus.state === "connecting") ? "Disconnect" : "Connect"; enabled: !root.busy && !root.workerPending; onClicked: root.activeStatus.profileId === modelData.id && (root.activeStatus.state === "connected" || root.activeStatus.state === "connecting") ? root.activateOperation("disconnect", modelData.id) : root.connectProfile(modelData.id) }
-                ToolButton { text: "⋯"; enabled: !root.busy; onClicked: root.editProfile(modelData) }
-              }
-            }
-          }
-          Text { visible: root.profiles.length === 0; text: "No profiles yet. Add one to get started."; textFormat: Text.PlainText; color: root.dim; padding: 8 }
-        }
-
-        ColumnLayout {
-          visible: root.editing
-          Layout.fillWidth: true
-          Layout.minimumWidth: 0
-          Layout.maximumWidth: popup.contentWidth
-          TextField { Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.maximumWidth: popup.contentWidth; placeholderText: "Profile name"; text: root.draft.name; onTextChanged: root.draft.name = text }
-          TextField { Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.maximumWidth: popup.contentWidth; placeholderText: "Server hostname or IP"; text: root.draft.server; onTextChanged: root.draft.server = text }
-          TextField { Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.maximumWidth: popup.contentWidth; placeholderText: "Username"; text: root.draft.username; onTextChanged: root.draft.username = text }
-          TextField { Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.maximumWidth: popup.contentWidth; placeholderText: root.selectedId ? "Password (blank keeps saved password)" : "Password"; echoMode: TextInput.Password; text: root.draft.password; onTextChanged: root.draft.password = text }
-          TextField { Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.maximumWidth: popup.contentWidth; placeholderText: "CA certificate path (optional)"; text: root.draft.caCert; onTextChanged: root.draft.caCert = text }
-          TextField { Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.maximumWidth: popup.contentWidth; placeholderText: "PPP options, comma-separated"; text: (root.draft.pppOptions || []).join(", "); onTextChanged: root.draft.pppOptions = text.split(",").map(function(item) { return item.trim() }).filter(function(item) { return item !== "" }) }
-          TextField { Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.maximumWidth: popup.contentWidth; placeholderText: "Corporate DNS servers, e.g. 10.36.10.10, 10.36.0.15"; text: root.dnsServerInput; onTextChanged: root.dnsServerInput = text }
-          TextField { Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.maximumWidth: popup.contentWidth; placeholderText: "DNS routing domains, e.g. corp.local"; text: root.dnsDomainInput; onTextChanged: root.dnsDomainInput = text }
-          Text {
-            Layout.fillWidth: true
-            Layout.minimumWidth: 0
-            Layout.maximumWidth: popup.contentWidth - Style.space(24)
-            text: "Optional. Enter both DNS servers and domains, separated by commas. Domains are routed only through the VPN DNS. Applied per VPN link with systemd-resolved; for .local names, the system resolver must allow unicast DNS lookup."
-            textFormat: Text.PlainText
-            color: root.dim
-            wrapMode: Text.Wrap
-          }
-          CheckBox { Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.maximumWidth: popup.contentWidth; text: "Ignore certificate warnings"; checked: root.draft.certWarn; onToggled: root.draft.certWarn = checked }
-          CheckBox { Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.maximumWidth: popup.contentWidth; text: "Detailed connection logs"; checked: root.draft.debugLogging === true; onToggled: root.draft.debugLogging = checked }
-          CheckBox { Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.maximumWidth: popup.contentWidth; text: "Send TLS hostname extension (--tls-ext)"; checked: root.draft.tlsExt; onToggled: root.draft.tlsExt = checked }
-          CheckBox { Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.maximumWidth: popup.contentWidth; text: "Preserve a route to the VPN server"; checked: root.draft.saveServerRoute; onToggled: root.draft.saveServerRoute = checked }
-          CheckBox { Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.maximumWidth: popup.contentWidth; text: "Route all traffic through VPN"; checked: root.fullRouteDraft; onToggled: root.fullRouteDraft = checked }
-          Text {
-            Layout.fillWidth: true
-            Layout.minimumWidth: 0
-            Layout.maximumWidth: popup.contentWidth - Style.space(24)
-            visible: !root.fullRouteDraft
-            text: "Only these work networks use SSTP; other traffic keeps its normal route. Add CIDRs one by one, or paste several separated by commas."
-            textFormat: Text.PlainText
-            color: root.dim
-            wrapMode: Text.Wrap
-          }
-          Flow {
-            Layout.fillWidth: true
-            Layout.minimumWidth: 0
-            Layout.maximumWidth: popup.contentWidth
-            Layout.preferredHeight: childrenRect.height
-            visible: !root.fullRouteDraft
-            spacing: Style.space(6)
-            Repeater {
-              model: root.routeTokens
-              delegate: Rectangle {
-                required property int index
-                required property string modelData
-                radius: height / 2
-                color: Qt.darker(root.barForeground, 1.75)
-                implicitHeight: Style.space(30)
-                implicitWidth: chipRow.implicitWidth + Style.space(12)
-                RowLayout {
-                  id: chipRow
-                  anchors.fill: parent
-                  anchors.leftMargin: Style.space(8)
-                  anchors.rightMargin: Style.space(2)
-                  spacing: Style.space(4)
-                  Text {
-                    Layout.maximumWidth: popup.contentWidth - Style.space(64)
-                    text: modelData
-                    textFormat: Text.PlainText
-                    elide: Text.ElideMiddle
-                    color: root.barForeground
-                  }
-                  ToolButton {
-                    text: "×"
-                    Accessible.name: "Remove " + modelData
-                    onClicked: root.removeRoute(index)
-                  }
+                  color: root.activeVpn ? root.accentInk : root.muted
+                  text: root.connected ? trCatalog.t("online") + " · " + root.activeStatus.ip + " · " + Backend.elapsedSince(root.activeStatus.since, root.nowSeconds)
+                    : trCatalog.t(root.connecting ? "connecting" : "offline")
                 }
               }
+              C.BusyIndicator { visible: running; running: !!root.setupAction || root.connecting || root.operation === "test"; implicitWidth: Style.space(24); implicitHeight: implicitWidth }
+              VpnButton { enabled: !root.modifying; text: "＋"; hint: trCatalog.t("new"); onClicked: root.edit(null) }
+              VpnButton { text: "󰒓"; hint: trCatalog.t("tools"); selected: root.settings; onClicked: { root.settings = !root.settings; root.menuId = ""; if (root.settings) root.setup("check") } }
             }
-          }
-          RowLayout {
-            Layout.fillWidth: true
-            Layout.minimumWidth: 0
-            Layout.maximumWidth: popup.contentWidth
-            visible: !root.fullRouteDraft
-            TextField {
-              id: routeInputField
+            RowLayout {
+              visible: root.settings
+              VpnButton { text: trCatalog.t("refresh"); enabled: !root.busy; onClicked: root.run("list") }
+              VpnButton {
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                text: trCatalog.t("path")
+                onClicked: root.copyValue(Quickshell.env("HOME") + "/.config/omarchy/sstp-manager/profiles")
+              }
+            }
+            Divider {}
+            SystemSetup {
               Layout.fillWidth: true
               Layout.minimumWidth: 0
-              placeholderText: "Work network, e.g. 192.168.1.0/24"
-              text: root.routeInput
-              onTextChanged: root.routeInput = text
-              onAccepted: root.addRoutes()
+              visible: root.settings || root.needsSetup || root.modifying
+              strings: trCatalog
+              info: root.systemInfo || ({})
+              errorText: root.setupError
+              version: String(root.manifest.version || "")
+              busy: !!root.setupAction || root.busy
+              vpnActive: root.activeVpn
+              onRequested: action => root.setup(action)
             }
-            Button {
-              text: "Add"
-              enabled: root.routeInput.trim() !== ""
-              onClicked: root.addRoutes()
+            Divider { visible: root.settings || root.needsSetup }
+            VpnText { text: trCatalog.t("profiles").toUpperCase(); font.pixelSize: Style.font.bodySmall; font.bold: true; color: root.muted; Layout.topMargin: Style.space(5) }
+            ActionRow { visible: !root.profiles.length; enabled: !root.modifying; text: trCatalog.t("new"); selected: true; onClicked: root.edit(null) }
+            Repeater {
+              model: root.profiles
+              delegate: ColumnLayout {
+                id: row
+                required property var modelData
+                readonly property bool current: root.activeVpn && root.activeId === modelData.id
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                spacing: Style.space(2)
+                Rectangle {
+                  Layout.fillWidth: true
+                  Layout.minimumWidth: 0
+                  implicitHeight: line.implicitHeight + Style.space(12)
+                  radius: Math.min(Style.cornerRadius, Style.space(8))
+                  color: row.current ? Qt.alpha(root.accentInk, 0.1) : hover.hovered ? Qt.alpha(root.ink, 0.06) : "transparent"
+                  HoverHandler { id: hover }
+                  RowLayout {
+                    id: line
+                    anchors.fill: parent
+                    anchors.margins: Style.space(6)
+                    spacing: Style.space(8)
+                    VpnText { text: row.current ? "●" : "○"; color: row.current ? root.accentInk : root.muted }
+                    ColumnLayout {
+                      Layout.fillWidth: true
+                      Layout.minimumWidth: 0
+                      spacing: Style.space(3)
+                      VpnText {
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        text: row.modelData.name
+                        font.bold: true
+                        font.pixelSize: Style.font.title
+                        wrapMode: Text.NoWrap
+                        elide: Text.ElideRight
+                        color: row.current ? root.accentInk : root.ink
+                      }
+                      VpnText {
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        text: row.modelData.server
+                        color: root.muted
+                        wrapMode: Text.NoWrap
+                        elide: Text.ElideMiddle
+                      }
+                    }
+                    ToggleSwitch {
+                      checked: row.current
+                      enabled: root.monitorReady && !root.modifying && (row.current || (!root.activeVpn && !root.needsSetup))
+                      opacity: enabled ? 1 : 0.4
+                      busy: root.busy || !!root.startingId
+                      Accessible.name: row.modelData.name
+                      onToggled: {
+                        root.menuId = ""
+                        root.run(row.current ? "disconnect" : "connect", [row.modelData.id])
+                      }
+                    }
+                    VpnButton {
+                      text: "•••"
+                      enabled: !root.modifying
+                      hint: trCatalog.t("actions")
+                      selected: root.menuId === row.modelData.id
+                      onClicked: { root.menuId = selected ? "" : row.modelData.id; root.settings = false }
+                    }
+                  }
+                }
+                ColumnLayout {
+                  visible: root.menuId === row.modelData.id
+                  Layout.fillWidth: true
+                  Layout.leftMargin: Style.space(18)
+                  spacing: 0
+                  enabled: !root.busy
+                  ActionRow { visible: !root.confirming; text: "󰏫   " + trCatalog.t("edit"); onClicked: root.edit(row.modelData) }
+                  ActionRow { visible: !root.confirming; text: "󰆏   " + trCatalog.t("duplicate"); onClicked: root.run("duplicate", [row.modelData.id, Backend.profileId()]) }
+                  ActionRow { visible: !root.confirming; enabled: !root.activeVpn; text: "󰒍   " + trCatalog.t("test"); onClicked: root.run("test", [row.modelData.id]) }
+                  RowLayout {
+                    visible: !root.confirming
+                    Layout.fillWidth: true
+                    VpnText {
+                      Layout.fillWidth: true
+                      Layout.minimumWidth: 0
+                      Layout.leftMargin: Style.space(8)
+                      text: trCatalog.t("quick")
+                    }
+                    ToggleSwitch {
+                      checked: !!row.modelData.quick
+                      enabled: row.modelData.quickAvailable && (!row.modelData.caCert || checked)
+                      opacity: enabled ? 1 : 0.4
+                      Accessible.name: trCatalog.t("quick")
+                      onToggled: root.run(checked ? "revoke" : "approve", [row.modelData.id])
+                    }
+                  }
+                  VpnText {
+                    visible: !root.confirming
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    Layout.leftMargin: Style.space(8)
+                    Layout.bottomMargin: Style.space(6)
+                    color: root.muted
+                    font.pixelSize: Style.font.bodySmall
+                    text: trCatalog.t(!row.modelData.quickAvailable ? "quickInstall" : row.modelData.caCert ? "quickCa" : "quickHint")
+                  }
+                  ActionRow { visible: !root.confirming; enabled: !row.current; danger: true; text: "󰆴   " + trCatalog.t("delete"); onClicked: root.confirming = true }
+                  VpnText { visible: root.confirming; Layout.fillWidth: true; text: trCatalog.t("confirm").arg(row.modelData.name) }
+                  RowLayout {
+                    visible: root.confirming
+                    VpnButton { text: trCatalog.t("cancel"); onClicked: root.confirming = false }
+                    VpnButton { text: trCatalog.t("delete"); danger: true; enabled: !row.current; onClicked: root.run("delete", [row.modelData.id]) }
+                  }
+                }
+              }
+            }
+            Divider {}
+            VpnText {
+              Layout.fillWidth: true
+              visible: root.connected && !!text
+              color: Commons.Color.urgent
+              text: (root.activeStatus.dnsErrors || []).join("\n")
+            }
+            ActionRow {
+              visible: root.connected
+              text: (root.details ? "⌄   " : "›   ") + trCatalog.t("details")
+              selected: root.details
+              onClicked: root.details = !root.details
+            }
+            ColumnLayout {
+              visible: root.connected && root.details
+              Layout.fillWidth: true
+              Layout.leftMargin: Style.space(12)
+              Layout.rightMargin: Style.space(10)
+              spacing: Style.space(8)
+              RowLayout {
+                Layout.fillWidth: true
+                Datum { label: "IP"; value: root.activeStatus.ip || "—" }
+                VpnButton { text: "󰆏"; hint: trCatalog.t("copy"); onClicked: root.copyValue(root.activeStatus.ip) }
+              }
+              Datum { label: trCatalog.t("interface"); value: root.activeStatus.pppInterface || "—" }
+              Datum { label: trCatalog.t("routing"); value: trCatalog.t(root.activeStatus.routeMode === "full" ? "full" : "split") }
+              Datum { label: "DNS"; value: (root.activeStatus.dns || []).join("\n") || "—" }
+              Datum { label: trCatalog.t("domains"); value: (root.activeStatus.dnsDomains || []).join("\n") || "—" }
+              Datum { label: trCatalog.t("received"); value: Backend.traffic(root.activeStatus.rxBytes) }
+              Datum { label: trCatalog.t("sent"); value: Backend.traffic(root.activeStatus.txBytes) }
+            }
+            ActionRow {
+              visible: root.connected
+              enabled: !root.busy
+              selected: !!root.report
+              text: "⇄   " + trCatalog.t("check")
+              onClicked: { if (root.report) root.report = null; else root.run("diagnostics") }
+            }
+            ColumnLayout {
+              Layout.fillWidth: true
+              visible: root.connected && !!root.report
+              Layout.leftMargin: Style.space(12)
+              Repeater {
+                model: root.report ? [{network: trCatalog.t("internet"), interface: root.report.internetInterface, ok: root.report.internetOk, error: root.report.internetRouteError}].concat(root.report.routes || []) : []
+                delegate: VpnText {
+                  required property var modelData
+                  Layout.fillWidth: true
+                  color: modelData.ok ? root.accentInk : Commons.Color.urgent
+                  text: (modelData.ok ? "✓ " : "× ") + modelData.network + " → " + (modelData.interface || "—") + " " + (modelData.error || "")
+                }
+              }
+              VpnText { Layout.fillWidth: true; visible: !!text; color: Commons.Color.urgent; text: root.report ? root.report.routeErrors.join("\n") : "" }
+            }
+            RowLayout {
+              Layout.fillWidth: true
+              ActionRow {
+                selected: root.showLog
+                text: "≡   " + trCatalog.t("log")
+                onClicked: { root.showLog = !root.showLog; if (root.showLog) root.run("logs") }
+              }
+              VpnButton { visible: root.showLog; enabled: !root.busy; text: trCatalog.t("clear"); onClicked: root.run("clear-logs") }
+            }
+            VpnLog {
+              Layout.fillWidth: true
+              Layout.minimumWidth: 0
+              visible: root.showLog
+              rows: root.logRows
+              profiles: root.profiles
+              strings: trCatalog
             }
           }
-          RowLayout {
+          VpnText {
             Layout.fillWidth: true
             Layout.minimumWidth: 0
-            Layout.maximumWidth: popup.contentWidth
-            Button { text: "Save"; enabled: !root.busy && !root.workerPending; onClicked: root.saveProfile() }
-            Button { text: "Test connection"; enabled: !root.busy && !root.workerPending && root.selectedId !== ""; onClicked: root.activateOperation("test", root.selectedId) }
-            Button { text: "Cancel"; onClicked: root.editing = false }
+            visible: !!text
+            color: root.failed ? Commons.Color.urgent : root.accentInk
+            text: root.operation === "test" ? trCatalog.t("testing") : root.message
           }
-          RowLayout {
-            Layout.fillWidth: true
-            Layout.minimumWidth: 0
-            Layout.maximumWidth: popup.contentWidth
-            visible: root.selectedId !== ""
-            Button { text: "Duplicate"; enabled: !root.busy && !root.workerPending; onClicked: root.run("duplicate", [root.selectedId, "p" + Date.now().toString(36)]) }
-            Button { text: "Delete"; enabled: !root.busy && !root.workerPending; onClicked: root.run("delete", [root.selectedId]) }
-          }
-        }
-
-        RowLayout {
-          Layout.fillWidth: true
-          Layout.minimumWidth: 0
-          Button { text: "Refresh"; enabled: !root.busy && !root.workerPending; onClicked: { root.refresh(); statusTimer.restart() } }
-          Button { text: "View log"; enabled: !root.busy && !root.workerPending; onClicked: { root.showLog = !root.showLog; if (root.showLog) root.loadLog() } }
-          Button {
-            text: "Copy profiles folder path"
-            onClicked: {
-              Quickshell.execDetached(["wl-copy", Quickshell.env("HOME") + "/.config/omarchy/sstp-manager/profiles"])
-              root.message = "Profiles folder path copied"
-            }
-          }
-        }
-        RowLayout {
-          visible: root.showLog
-          Layout.fillWidth: true
-          Layout.minimumWidth: 0
-          Text { text: "Connection log"; color: root.dim; Layout.fillWidth: true }
-          Button { text: "Clear log"; enabled: !root.busy && !root.workerPending; onClicked: root.clearLog() }
-        }
-        TextArea {
-          Layout.fillWidth: true
-          Layout.minimumWidth: 0
-          Layout.preferredHeight: root.showLog ? 130 : 0
-          visible: root.showLog
-          text: root.logText
-          readOnly: true
-          wrapMode: TextEdit.Wrap
-          textFormat: TextEdit.PlainText
-          color: root.barForeground
-          selectByMouse: true
-        }
         }
       }
     }
