@@ -274,7 +274,7 @@ def clear_log(path):
 
 def log_failure(error):
     # Early failures may precede the creation of the root-managed runtime directory.
-    if len(sys.argv) < 3 or sys.argv[1] not in ("connect", "disconnect", "test"):
+    if len(sys.argv) < 3 or sys.argv[1] not in ("connect", "disconnect", "test", "retry"):
         return
     key = "operationFailed"
     if "Secret Service" in str(error):
@@ -314,14 +314,169 @@ def active_session():
     raise ProcessLookupError("VPN session changed")
 
 
+BUNDLE_VERSION = "org.dusec.sstp-manager/profiles/1"
+BUNDLE_LIMIT = 8 * 1024 * 1024
+PORTABLE = ALLOWED - {"password"}
+
+
+def portable_profile(item):
+    if not isinstance(item, dict) or set(item) - PORTABLE:
+        raise ValueError("Invalid profile fields")
+    for key, value in item.items():
+        if key in ("routes", "dnsServers", "dnsDomains", "pppOptions"):
+            if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+                raise ValueError("Invalid profile list")
+        elif key in ("certWarn", "saveServerRoute", "debugLogging", "tlsExt"):
+            if not isinstance(value, bool):
+                raise ValueError("Invalid profile switch")
+        elif key == "port":
+            if value != 443:
+                raise ValueError("Unsupported port")
+        elif not isinstance(value, str) or any(ord(c) < 32 for c in value):
+            raise ValueError("Invalid profile text")
+    clean = valid_profile(item)
+    clean.pop("password", None)
+    if not clean["username"].strip() or clean["pppOptions"] != item.get("pppOptions", []):
+        raise ValueError("Invalid username or PPP options")
+    if len(json.dumps(clean, ensure_ascii=False, indent=2).encode()) > 65536:
+        raise ValueError("Profile is too large")
+    return clean
+
+
+def transfer_profiles(command, filename):
+    path = Path(filename).expanduser()
+    if not path.is_absolute() or path.suffix.lower() != ".json" or path.resolve().is_relative_to(PROFILES.resolve()):
+        raise ValueError("transferPath")
+    if command == "export":
+        items = []
+        for source in sorted(PROFILES.glob("*.json")):
+            item = read_profile(source)
+            items.append(portable_profile({k: v for k, v in item.items() if k in PORTABLE}))
+        if not items:
+            raise ValueError("emptyProfiles")
+        payload = json.dumps({"format": BUNDLE_VERSION, "profiles": items}, ensure_ascii=False, indent=2).encode()
+        if len(payload) > BUNDLE_LIMIT:
+            raise ValueError("transferSize")
+        # Never overwrite an existing backup or follow a destination link.
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+        except Exception:
+            path.unlink(missing_ok=True)
+            raise
+        return {"count": len(items), "path": str(path)}
+
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("transferPath")
+        raw = stream.read(BUNDLE_LIMIT + 1)
+    if len(raw) > BUNDLE_LIMIT:
+        raise ValueError("transferSize")
+    bundle = json.loads(raw)
+    if (not isinstance(bundle, dict) or bundle.get("format") != BUNDLE_VERSION
+            or not isinstance(bundle.get("profiles"), list) or not bundle["profiles"]):
+        raise ValueError("invalidBundle")
+    # Validate the whole bundle before writing any file. Imported profiles get
+    # fresh IDs and cannot inherit any Secret Service or Polkit authorization.
+    items = [portable_profile(item) for item in bundle["profiles"]]
+    existing = set()
+    for source in PROFILES.glob("*.json"):
+        item = read_profile(source)
+        existing.add((item.get("name"), item.get("server"), item.get("username")))
+    created = []
+    try:
+        for item in items:
+            key = item["name"], item["server"], item["username"]
+            if key in existing:
+                continue
+            target = profile_path("p" + secrets.token_hex(16))
+            if target.exists():
+                raise FileExistsError
+            write_json(target, item)
+            created.append(target)
+            existing.add(key)
+    except Exception:
+        for target in created:
+            target.unlink(missing_ok=True)
+        raise
+    return {"count": len(created), "skipped": len(items) - len(created)}
+
+
+def retry_preference(path):
+    # Store this independently: editing the approved profile would revoke it.
+    return BASE / "reconnect" / path.name
+
+
+def retry_enabled(path):
+    try:
+        return approved(path) and read_profile(retry_preference(path)) == {"revision": path.stat().st_ctime_ns}
+    except (OSError, ValueError):
+        return False
+
+
+def set_retry(path, enabled):
+    pref = retry_preference(path)
+    if enabled:
+        if not approved(path) or not read_profile(path).get("secretId"):
+            raise ValueError("retryApproval")
+        pref.parent.mkdir(mode=0o700, exist_ok=True)
+        write_json(pref, {"revision": path.stat().st_ctime_ns})
+    else:
+        pref.unlink(missing_ok=True)
+
+
+def last_session():
+    try:
+        return json.loads((RUNTIME / f"{os.getuid()}.json").read_text())
+    except FileNotFoundError:
+        return {}
+
+
+def can_retry(path):
+    if not retry_enabled(path):
+        return False
+    current = last_session()
+    if current and (current.get("state") == "disconnected" or current.get("profileId") != path.stem):
+        return False
+    try:
+        active_session()
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    return False
+
+
 def run():
     command = sys.argv[1] if len(sys.argv) > 1 else "list"
     if command not in ("logs", "clear-logs"):
         ensure_dirs()
-    if command in ("save", "duplicate", "delete", "migrate", "connect", "test", "approve"):
-        lock = (BASE / ".profiles.lock").open("a")
-        fcntl.flock(lock, fcntl.LOCK_EX)
-    if command == "migrate":
+    if command in ("save", "duplicate", "delete", "migrate", "connect", "disconnect", "test", "approve", "revoke", "retry", "set-retry", "import", "export"):
+        with (BASE / ".profiles.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return dispatch(command)
+    return dispatch(command)
+
+
+def dispatch(command):
+    if command in ("import", "export"):
+        try:
+            result = transfer_profiles(command, sys.argv[2])
+        except FileExistsError:
+            raise ValueError("transferExists") from None
+        except OSError:
+            raise ValueError("transferPath") from None
+        except (ValueError, TypeError, RecursionError) as error:
+            if str(error) in ("transferPath", "transferSize", "emptyProfiles"):
+                raise
+            raise ValueError("invalidBundle") from None
+        print(json.dumps(result))
+    elif command == "set-retry":
+        set_retry(profile_path(sys.argv[2]), sys.argv[3] == "on")
+        print(json.dumps({"ok": True}))
+    elif command == "migrate":
         count = sum(migrate(profile_path(p.stem)) for p in PROFILES.glob("*.json"))
         print(json.dumps({"migrated": count}))
     elif command == "list":
@@ -333,6 +488,7 @@ def run():
                 item["hasPassword"] = bool(item.pop("password", "") or item.get("secretId"))
                 item.pop("secretId", None)
                 item["quick"] = approved(path)
+                item["autoReconnect"] = retry_enabled(path)
                 item["quickAvailable"] = QUICK.is_file()
                 rows.append(item)
             except Exception:
@@ -355,6 +511,7 @@ def run():
             if ref:
                 keyring("clear", path.stem, ref)
             path.unlink()
+            set_retry(path, False)
         print(json.dumps({"ok": True}))
     elif command == "duplicate":
         original = profile_path(sys.argv[2])
@@ -365,7 +522,10 @@ def run():
         if source.get("secretId"):
             source["password"] = keyring("lookup", original.stem, source["secretId"])
         source["name"] = str(source.get("name", "Profile"))[:75] + " copy"
-        save_profile(target, valid_profile(source), {})
+        if source.get("password"):
+            save_profile(target, valid_profile(source), {})
+        else:
+            write_json(target, portable_profile({k: v for k, v in source.items() if k in PORTABLE}))
         print(json.dumps({"ok": True}))
     elif command == "status":
         try:
@@ -401,13 +561,14 @@ def run():
                 except OSError:
                     continue
             value["dns"] = value.get("dnsServers") or dns
+            value["autoReconnect"] = retry_enabled(profile_path(value["profileId"]))
             value.setdefault("dnsDomains", [])
             value.setdefault("dnsErrors", [])
             print(json.dumps(value))
-        except FileNotFoundError:
-            print('{"state":"disconnected","profileId":"","ip":"","since":0,"message":""}')
-        except ProcessLookupError:
-            print('{"state":"disconnected","profileId":"","ip":"","since":0,"message":""}')
+        except (FileNotFoundError, ProcessLookupError):
+            last = last_session()
+            print(json.dumps({"state": "disconnected", "profileId": "", "ip": "", "since": 0, "message": "",
+                              "manual": last.get("state") == "disconnected"}))
     elif command == "diagnostics":
         try:
             value = active_session()
@@ -452,19 +613,37 @@ def run():
         for log_path in (LOG, FAILURES):
             clear_log(log_path)
         print(json.dumps({"ok": True}))
-    elif command in ("connect", "disconnect", "test", "approve", "revoke"):
+    elif command in ("connect", "disconnect", "test", "approve", "revoke", "retry"):
         ident = sys.argv[2] if len(sys.argv) > 2 else ""
         path = profile_path(ident)
-        payload = credential_input(path) if command in ("connect", "test", "approve") else ""
+        automatic = command == "retry"
+        if automatic and not can_retry(path):
+            sys.exit(3)
+        if automatic:
+            command = "connect"
+        try:
+            payload = credential_input(path) if command in ("connect", "test", "approve") else ""
+        except (ValueError, RuntimeError) as error:
+            if not automatic:
+                raise
+            log_failure(error)
+            sys.exit(4)
+        if automatic and not can_retry(path):
+            sys.exit(3)
         helper = str(HELPER)
-        if command == "revoke" or (command in ("connect", "disconnect") and approved(path)):
+        if automatic or command == "revoke" or (command in ("connect", "disconnect") and approved(path)):
             helper = str(QUICK)
         if command in ("approve", "revoke") and not QUICK.is_file():
             raise RuntimeError("Run sudo ./scripts/install.sh from the updated plugin directory first")
         result = subprocess.run(["/usr/bin/pkexec", "--disable-internal-agent", helper, command, ident], input=payload, text=True, capture_output=True, timeout=45)
+        if command == "revoke" and not result.returncode:
+            set_retry(path, False)
         if result.stdout:
             print(result.stdout.strip())
         if result.returncode:
+            if automatic and (result.returncode in (126, 127) or "Approve passwordless" in result.stderr):
+                log_failure(RuntimeError("Approve passwordless access again"))
+                sys.exit(3)
             raise RuntimeError(result.stderr.strip() or "Privileged helper failed")
     else:
         raise ValueError("Unknown command")

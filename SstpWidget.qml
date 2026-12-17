@@ -42,7 +42,35 @@ Panel {
   property var draft: null
   property string menuId: ""
   property bool confirming: false
-  property bool settings: false
+  property bool toolsOpen: false
+  property string transferAction: ""
+  property string transferPath: ""
+  property bool returningFromPicker: false
+  property bool pickerFailed: false
+  signal transferResult(string feedback, bool error)
+  readonly property bool retryPending: !!monitor && !!monitor.retryPending
+  readonly property bool retryRunning: !!monitor && !!monitor.retryRunning
+  function selectFile(action, path) {
+    var args = ["/usr/bin/env", "/usr/bin/zenity", "--file-selection", "--file-filter=JSON | *.json"]
+    if (action === "export")
+      args.push("--save", "--filename=" + path.replace(/^~\//, Quickshell.env("HOME") + "/"))
+    returningFromPicker = true
+    root.close()
+    picker.command = args
+    picker.running = true
+  }
+  Process {
+    id: picker
+    stdout: StdioCollector { id: picked; waitForEnd: true }
+    stderr: StdioCollector {}
+    onExited: function(code) {
+      root.pickerFailed = code !== 0 && code !== 1
+      if (code === 0 && picked.text.trim()) root.transferPath = picked.text.trim()
+      root.toolsOpen = true
+      root.returningFromPicker = false
+      root.open()
+    }
+  }
   property var systemInfo: null
   property string setupError: ""
   property string setupAction: ""
@@ -56,7 +84,7 @@ Panel {
   property var queuedAction: null
   property int nowSeconds: Math.floor(Date.now() / 1000)
   Timer {
-    running: root.opened && root.connected
+    running: root.opened && (root.connected || root.retryPending)
     interval: 1000
     repeat: true
     triggeredOnStart: true
@@ -72,7 +100,7 @@ Panel {
   readonly property bool connecting: activeStatus.state === "connecting" || startingId !== ""
   readonly property bool activeVpn: connected || connecting
   readonly property string activeId: startingId || activeStatus.profileId || ""
-  readonly property bool busy: !!queuedAction || (operation !== "" && operation !== "logs")
+  readonly property bool busy: retryRunning || !!queuedAction || (operation !== "" && operation !== "logs")
   readonly property string pluginDir: Quickshell.env("HOME") + "/.config/omarchy/plugins/" + String(manifest.id || moduleName)
   readonly property color ink: Commons.Color.popups.text
   readonly property color accentInk: Commons.Color.accent
@@ -83,6 +111,7 @@ Panel {
 
   function setup(action) {
     if (setupAction || (action !== "check" && (activeVpn || busy))) return
+    if (action !== "check" && monitor) monitor.cancelRetry()
     setupAction = action
     setupError = ""
     if (action === "check") {
@@ -121,7 +150,7 @@ Panel {
   function edit(item) {
     menuId = ""
     message = ""
-    settings = false
+    toolsOpen = false
     showLog = false
     draft = item || {pppOptions: ["require-mschap-v2", "refuse-eap", "usepeerdns", "noauth"]}
   }
@@ -136,6 +165,10 @@ Panel {
     }
   }
   function run(cmd, args, data) {
+    if (monitor && (cmd === "connect" || cmd === "disconnect" || cmd === "test"
+          || (args && args[0] === monitor.armedId && ["delete", "revoke", "set-retry"].includes(cmd)))) {
+      monitor.cancelRetry()
+    }
     // Reading the log must not disable controls or swallow a click.
     if (operation || queuedAction) {
       if (cmd === "list") listPending = true
@@ -147,6 +180,7 @@ Panel {
       message = ""
       failed = false
     }
+    if (cmd === "save" && monitor && draft && draft.id === monitor.armedId) monitor.cancelRetry()
     if (cmd === "connect") startingId = args[0]
     if (cmd === "disconnect" || cmd === "connect") report = null
     operation = cmd
@@ -166,7 +200,12 @@ Panel {
       run("list")
     } else {
       menuId = ""
-      settings = false
+      toolsOpen = false
+      if (!returningFromPicker) {
+        transferAction = ""
+        transferPath = ""
+        pickerFailed = false
+      }
       showLog = false
       report = null
       draft = null
@@ -194,14 +233,30 @@ Panel {
       if (code !== 0) {
         if (cmd === "connect") root.startingId = ""
         try { error = JSON.parse(error).error || error } catch (_) {}
+        if (cmd === "import" || cmd === "export") {
+          root.transferResult(trCatalog.t(error, trCatalog.t("invalidBundle")), true)
+          return
+        }
         root.failed = true
-        root.message = error.startsWith("Secret Service operation failed") ? trCatalog.t("keyringFailed")
+        root.message = error === "retryApproval" ? trCatalog.t("retryApproval")
+          : error.startsWith("Secret Service operation failed") ? trCatalog.t("keyringFailed")
           : error.startsWith("Secret Service unavailable") ? trCatalog.t("keyringUnavailable")
           : error || trCatalog.t("error")
         return
       }
       try {
-        if (cmd === "list") {
+        if (cmd === "import" || cmd === "export") {
+          var summary = JSON.parse(result)
+          root.transferResult(cmd === "export" ? trCatalog.t("exported").arg(summary.count).arg(summary.path)
+                            : trCatalog.t("imported").arg(summary.count).arg(summary.skipped), false)
+          if (cmd === "import") root.run("list")
+        } else if (cmd === "set-retry") {
+          if (root.monitor) {
+            root.monitor.ignoredSession = ""
+            root.monitor.refresh(true)
+          }
+          root.run("list")
+        } else if (cmd === "list") {
           root.profiles = JSON.parse(result)
           if (root.monitor) root.monitor.refresh(false)
         } else if (cmd === "logs" || cmd === "clear-logs") {
@@ -337,10 +392,10 @@ Panel {
               }
               C.BusyIndicator { visible: running; running: !!root.setupAction || root.connecting || root.operation === "test"; implicitWidth: Style.space(24); implicitHeight: implicitWidth }
               VpnButton { enabled: !root.modifying; text: "＋"; hint: trCatalog.t("new"); onClicked: root.edit(null) }
-              VpnButton { text: "󰒓"; hint: trCatalog.t("tools"); selected: root.settings; onClicked: { root.settings = !root.settings; root.menuId = ""; if (root.settings) root.setup("check") } }
+              VpnButton { text: "󰒓"; hint: trCatalog.t("tools"); selected: root.toolsOpen; onClicked: { root.toolsOpen = !root.toolsOpen; root.menuId = ""; if (root.toolsOpen) root.setup("check") } }
             }
             RowLayout {
-              visible: root.settings
+              visible: root.toolsOpen
               VpnButton { text: trCatalog.t("refresh"); enabled: !root.busy; onClicked: root.run("list") }
               VpnButton {
                 Layout.fillWidth: true
@@ -349,11 +404,30 @@ Panel {
                 onClicked: root.copyValue(Quickshell.env("HOME") + "/.config/omarchy/sstp-manager/profiles")
               }
             }
+            ProfileTransfer {
+              id: transfer
+              visible: root.toolsOpen
+              Layout.fillWidth: true
+              Layout.minimumWidth: 0
+              strings: trCatalog
+              busy: root.busy || root.modifying || picker.running
+              hasProfiles: root.profiles.length > 0
+              action: root.transferAction
+              path: root.transferPath
+              onChanged: (mode, filePath) => { root.transferAction = mode; root.transferPath = filePath }
+              onBrowse: (mode, filePath) => root.selectFile(mode, filePath)
+              onRequested: (command, filename) => root.run(command, [filename])
+              Component.onCompleted: if (root.pickerFailed) transfer.result(trCatalog.t("noPicker"), true)
+              Connections {
+                target: root
+                function onTransferResult(feedback, error) { transfer.result(feedback, error) }
+              }
+            }
             Divider {}
             SystemSetup {
               Layout.fillWidth: true
               Layout.minimumWidth: 0
-              visible: root.settings || root.needsSetup || root.modifying
+              visible: root.toolsOpen || root.needsSetup || root.modifying
               strings: trCatalog
               info: root.systemInfo || ({})
               errorText: root.setupError
@@ -362,7 +436,18 @@ Panel {
               vpnActive: root.activeVpn
               onRequested: action => root.setup(action)
             }
-            Divider { visible: root.settings || root.needsSetup }
+            Divider { visible: root.toolsOpen || root.needsSetup }
+            RowLayout {
+              visible: root.retryPending
+              Layout.fillWidth: true
+              VpnText {
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                text: !root.retryPending ? "" : root.retryRunning ? trCatalog.t("retryNow")
+                      : trCatalog.t("retryIn").arg(Math.max(0, Math.ceil(root.monitor.retryAt / 1000) - root.nowSeconds))
+              }
+              VpnButton { text: trCatalog.t("cancel"); enabled: !root.retryRunning; onClicked: root.monitor.cancelRetry() }
+            }
             VpnText { text: trCatalog.t("profiles").toUpperCase(); font.pixelSize: Style.font.bodySmall; font.bold: true; color: root.muted; Layout.topMargin: Style.space(5) }
             ActionRow { visible: !root.profiles.length; enabled: !root.modifying; text: trCatalog.t("new"); selected: true; onClicked: root.edit(null) }
             Repeater {
@@ -404,7 +489,7 @@ Panel {
                       VpnText {
                         Layout.fillWidth: true
                         Layout.minimumWidth: 0
-                        text: row.modelData.server
+                        text: row.modelData.server + (row.modelData.autoReconnect ? "  ↻" : "")
                         color: root.muted
                         wrapMode: Text.NoWrap
                         elide: Text.ElideMiddle
@@ -418,7 +503,8 @@ Panel {
                       Accessible.name: row.modelData.name
                       onToggled: {
                         root.menuId = ""
-                        root.run(row.current ? "disconnect" : "connect", [row.modelData.id])
+                        if (!row.current && !row.modelData.hasPassword) root.edit(row.modelData)
+                        else root.run(row.current ? "disconnect" : "connect", [row.modelData.id])
                       }
                     }
                     VpnButton {
@@ -426,7 +512,7 @@ Panel {
                       enabled: !root.modifying
                       hint: trCatalog.t("actions")
                       selected: root.menuId === row.modelData.id
-                      onClicked: { root.menuId = selected ? "" : row.modelData.id; root.settings = false }
+                      onClicked: { root.menuId = selected ? "" : row.modelData.id; root.toolsOpen = false }
                     }
                   }
                 }
@@ -438,7 +524,7 @@ Panel {
                   enabled: !root.busy
                   ActionRow { visible: !root.confirming; text: "󰏫   " + trCatalog.t("edit"); onClicked: root.edit(row.modelData) }
                   ActionRow { visible: !root.confirming; text: "󰆏   " + trCatalog.t("duplicate"); onClicked: root.run("duplicate", [row.modelData.id, Backend.profileId()]) }
-                  ActionRow { visible: !root.confirming; enabled: !root.activeVpn; text: "󰒍   " + trCatalog.t("test"); onClicked: root.run("test", [row.modelData.id]) }
+                  ActionRow { visible: !root.confirming; enabled: !root.activeVpn && !!row.modelData.hasPassword; text: "󰒍   " + trCatalog.t("test"); onClicked: root.run("test", [row.modelData.id]) }
                   RowLayout {
                     visible: !root.confirming
                     Layout.fillWidth: true
@@ -450,7 +536,7 @@ Panel {
                     }
                     ToggleSwitch {
                       checked: !!row.modelData.quick
-                      enabled: row.modelData.quickAvailable && (!row.modelData.caCert || checked)
+                      enabled: !!row.modelData.hasPassword && row.modelData.quickAvailable && (!row.modelData.caCert || checked)
                       opacity: enabled ? 1 : 0.4
                       Accessible.name: trCatalog.t("quick")
                       onToggled: root.run(checked ? "revoke" : "approve", [row.modelData.id])
@@ -465,6 +551,28 @@ Panel {
                     color: root.muted
                     font.pixelSize: Style.font.bodySmall
                     text: trCatalog.t(!row.modelData.quickAvailable ? "quickInstall" : row.modelData.caCert ? "quickCa" : "quickHint")
+                  }
+                  RowLayout {
+                    visible: !root.confirming
+                    Layout.fillWidth: true
+                    Layout.leftMargin: Style.space(8)
+                    VpnText { Layout.fillWidth: true; Layout.minimumWidth: 0; text: trCatalog.t("retryLabel") }
+                    ToggleSwitch {
+                      checked: !!row.modelData.autoReconnect
+                      enabled: !!row.modelData.quick
+                      opacity: enabled ? 1 : 0.4
+                      Accessible.name: trCatalog.t("retryLabel")
+                      onToggled: root.run("set-retry", [row.modelData.id, checked ? "off" : "on"])
+                    }
+                  }
+                  VpnText {
+                    visible: !root.confirming
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    Layout.leftMargin: Style.space(8)
+                    color: root.muted
+                    font.pixelSize: Style.font.bodySmall
+                    text: trCatalog.t(row.modelData.quick ? "retryHint" : "retryApproval")
                   }
                   ActionRow { visible: !root.confirming; enabled: !row.current; danger: true; text: "󰆴   " + trCatalog.t("delete"); onClicked: root.confirming = true }
                   VpnText { visible: root.confirming; Layout.fillWidth: true; text: trCatalog.t("confirm").arg(row.modelData.name) }

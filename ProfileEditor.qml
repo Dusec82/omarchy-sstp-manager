@@ -117,7 +117,7 @@ ColumnLayout {
     VpnButton {
       visible: !!editor.profile.id
       text: editor.strings.t("testSaved")
-      enabled: editor.canTest && !editor.busy
+      enabled: editor.canTest && !!editor.profile.hasPassword && !editor.busy
       onClicked: editor.testRequested()
     }
   }

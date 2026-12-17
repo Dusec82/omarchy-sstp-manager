@@ -4,9 +4,7 @@ A third-party Quickshell plugin for managing `sstp-client` VPN connections from 
 
 [English](#installation) · [Русский](#установка)
 
-**0.4.1 security update.** VPN operations now use a per-user lock, including connections approved for passwordless use. Disconnect before updating, then select **Update components** to replace the system helper and PPP hooks.
-
-**0.4.0** adds a bilingual profile editor, Secret Service password storage, optional per-profile authorization and a shared status monitor. The connection log includes route and DNS events.
+**New in 0.5.0** — [transfer all profiles](#transfer-all-profiles) in a single JSON file without passwords and optionally [reconnect after a drop](#reconnect-after-a-drop) for each approved profile. Tools stay closed when you open the panel.
 
 <img src="preview.png" width="440" alt="SSTP Manager showing example profiles and split-tunnel connection details">
 
@@ -21,6 +19,10 @@ Before connecting, unlock a Secret Service provider such as GNOME Keyring. Per-p
 Python and Polkit are required for graphical setup. For manual installation, run `sudo pacman -S --needed python polkit libsecret`, `sudo pacman -S --needed sstp-client ppp`, then `sudo ./scripts/install.sh` in `~/.config/omarchy/plugins/org.dusec.sstp-manager/`.
 
 Profiles are stored in `~/.config/omarchy/sstp-manager/profiles/` with directory permissions `0700` and file permissions `0600`. The first connect, disconnect, or test may prompt for Polkit authentication. Runtime connection logs are stored in `/run/omarchy-sstp-manager/` and the user runtime directory. They are removed at reboot.
+
+## Updating from 0.4.1
+
+For Git installations, run `omarchy plugin update org.dusec.sstp-manager`. Marketplace users can update when the new snapshot is available. The system helper and PPP hooks are unchanged from 0.4.1. Automatic retries are off by default.
 
 ## Updating from 0.3.0
 
@@ -44,6 +46,16 @@ Each duplicate gets a separate keyring entry. Deleting a profile removes its ent
 
 After installing the updated helper and Polkit policy, open **••• → Passwordless VPN** on a saved profile and authenticate as administrator. Any application running as your user in the active local session can then connect or disconnect this approved profile. Tests still require normal authorization. Saving or replacing the profile invalidates approval. Turn the switch off to revoke access. Custom CA files are unsupported in this mode. Root stores a private fingerprint under `/var/lib/omarchy-sstp-manager/approvals/`.
 
+## Transfer all profiles
+
+Open **⚙ → Export all**, choose a new JSON file and select **Save file**. The default destination is your home directory. Enter a path directly or use **…** to open the file picker (Zenity). Keep this file private. It contains usernames, server names, routes, DNS settings and CA file paths. Passwords, keyring references, approvals, retry preferences and certificate files are excluded.
+
+On the other PC, open **⚙ → Import profiles** and choose a trusted export (up to 8 MiB). Entries matching an existing name, server and username are skipped. The importer validates the entire file before adding profiles. Review each new profile, check its certificate settings and enter the VPN password before connecting.
+
+## Reconnect after a drop
+
+In a saved profile’s **•••** menu, enable **Passwordless VPN**, then **Reconnect on connection loss**. This option is off by default. The monitor retries a previously connected VPN after delays of 5, 15, 30, 60 and 120 seconds. You can cancel the countdown. Manual disconnection stops retries. Signing in does not start a VPN. Editing the profile requires renewed approval and opting in again.
+
 ## Usage
 
 Use **+** to create a profile and **•••** to edit, duplicate, test or delete one. The switch connects or disconnects a profile. Only one connection can be active. A test uses the saved settings. The interface follows the Omarchy language (English or Russian).
@@ -64,9 +76,7 @@ The helper passes PPP `noauth` for client mode. This disables server authenticat
 
 ## Установка
 
-**Обновление безопасности 0.4.1.** Операции VPN одного пользователя выполняются по очереди, в том числе при подключении без пароля администратора. Перед обновлением отключите VPN, затем нажмите **Обновить компоненты**, чтобы заменить системный helper и сценарии PPP.
-
-В **0.4.0** появились двуязычный редактор профилей, хранение паролей через Secret Service, отдельные разрешения для каждого профиля и единый монитор состояния. Журнал показывает события маршрутизации и DNS.
+**Новое в 0.5.0** — [перенос всех профилей](#перенос-всех-профилей) одним JSON-файлом без паролей и [переподключение при обрыве связи](#переподключение-при-обрыве-связи) по выбору для каждого разрешённого профиля. При открытии панели «Инструменты» остаются свёрнутыми.
 
 Перед подключением разблокируйте связку ключей Secret Service, например GNOME Keyring. Для настройки DNS в профиле нужна активная служба `systemd-resolved`. Плагин не изменяет системные настройки резолвера.
 
@@ -77,6 +87,10 @@ The helper passes PPP `noauth` for client mode. This disables server authenticat
 Для графической установки нужны Python и Polkit. Для ручной установки выполните `sudo pacman -S --needed python polkit libsecret`, `sudo pacman -S --needed sstp-client ppp`, затем `sudo ./scripts/install.sh` в каталоге `~/.config/omarchy/plugins/org.dusec.sstp-manager/`.
 
 Профили хранятся в `~/.config/omarchy/sstp-manager/profiles/`: права каталога — `0700`, файлов — `0600`. При первом подключении, отключении или тестировании Polkit может запросить подтверждение администратора. Текущие журналы соединения находятся в `/run/omarchy-sstp-manager/` и во временном каталоге пользователя. При перезагрузке они удаляются.
+
+## Обновление с 0.4.1
+
+При установке через Git выполните `omarchy plugin update org.dusec.sstp-manager`. В Marketplace обновление станет доступно после публикации новой версии. Системный helper и сценарии PPP остались прежними. По умолчанию переподключение отключено.
 
 ## Обновление с 0.3.0
 
@@ -99,6 +113,16 @@ The helper passes PPP `noauth` for client mode. This disables server authenticat
 ## Подключение без пароля администратора
 
 После установки обновлённого helper и политики Polkit откройте **••• → Без пароля администратора** у сохранённого профиля и подтвердите действие. Любое приложение вашего пользователя в активном локальном сеансе сможет подключать и отключать этот профиль. Для теста действует обычная авторизация. Сохранение или замена профиля сбрасывает разрешение. Для отзыва выключите переключатель. Режим недоступен с собственным файлом CA. Контрольная сумма хранится в `/var/lib/omarchy-sstp-manager/approvals/` с доступом только для root.
+
+## Перенос всех профилей
+
+Откройте **⚙ → Экспорт всех**, укажите новый JSON-файл и нажмите **Сохранить файл**. По умолчанию файл сохраняется в домашнем каталоге. Введите путь вручную или нажмите **…** для выбора файла через Zenity. Храните файл в надёжном месте. В нём есть логины, адреса серверов, маршруты, параметры DNS и пути к сертификатам. Пароли, ссылки на связку ключей, системные разрешения, настройки переподключения и сами сертификаты не переносятся.
+
+На другом ПК откройте **⚙ → Импорт профилей** и выберите доверенный файл объёмом до 8 МиБ. Плагин проверит весь файл до начала импорта. Если имя профиля, сервер и логин совпадают с существующей записью, плагин пропустит её. Проверьте настройки каждого нового профиля, включая сертификаты, и введите пароль VPN.
+
+## Переподключение при обрыве связи
+
+В меню **•••** сохранённого профиля включите **Без пароля администратора**, затем **Переподключаться при обрыве**. По умолчанию повторы выключены. После потери установленного соединения плагин сделает до пяти попыток с паузами 5, 15, 30, 60 и 120 секунд. Во время отсчёта можно нажать **Отмена**. Ручное отключение прекращает повторы. При входе в систему VPN сам не запускается. После изменения профиля нужно заново разрешить подключение без пароля администратора и включить повторы.
 
 ## Использование
 
