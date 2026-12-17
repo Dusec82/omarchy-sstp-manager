@@ -10,7 +10,7 @@ A third-party Quickshell plugin for managing `sstp-client` VPN connections from 
 
 ## Installation
 
-Before connecting, unlock a Secret Service provider such as GNOME Keyring. Per-profile DNS requires an active `systemd-resolved`. The plugin does not change your system resolver.
+Per-profile DNS requires an active `systemd-resolved`. The plugin does not change your system resolver.
 
 1. Add and enable the plugin with `omarchy plugin add https://github.com/Dusec82/omarchy-sstp-manager --enable`.
 2. Open SSTP Manager in the bar. If needed, use `omarchy bar move org.dusec.sstp-manager --section right` and `omarchy restart shell`.
@@ -38,9 +38,11 @@ Disconnect all SSTP Manager sessions. In **⚙ → System status**, select **Rem
 
 ## VPN passwords
 
-Use an unlocked Secret Service provider (GNOME Keyring is one option) and the libsecret utility `secret-tool`. The first connection, test, approval or save of a legacy profile migrates its password. To migrate all profiles now, run `python3 ~/.config/omarchy/plugins/org.dusec.sstp-manager/scripts/backend.py migrate` as your desktop user. The password is removed from JSON only after read-back verification. Existing backups may still contain passwords. Re-approve passwordless access after migration.
+SSTP Manager uses `secret-tool` from libsecret and a Secret Service provider such as GNOME Keyring. On Omarchy, GNOME Keyring normally unlocks automatically when you sign in with your password. Unlock it manually only if prompted.
 
-Each duplicate gets a separate keyring entry. Deleting a profile removes its entry. On another PC, enter the password again. Unlock the keyring if prompted. Disconnecting does not need the keyring.
+The first connection, test, approval or save of a legacy profile migrates its password. To migrate all profiles now, run `python3 ~/.config/omarchy/plugins/org.dusec.sstp-manager/scripts/backend.py migrate` as your desktop user. The password is removed from JSON only after read-back verification. Existing backups may still contain passwords. Re-approve passwordless access after migration.
+
+Each duplicate gets a separate keyring entry. Deleting a profile removes its entry. On another PC, enter the password again. Disconnecting does not need the keyring.
 
 ## Passwordless VPN (optional)
 
@@ -78,7 +80,7 @@ The helper passes PPP `noauth` for client mode. This disables server authenticat
 
 **Новое в 0.5.0** — [перенос всех профилей](#перенос-всех-профилей) одним JSON-файлом без паролей и [переподключение при обрыве связи](#переподключение-при-обрыве-связи) по выбору для каждого разрешённого профиля. При открытии панели «Инструменты» остаются свёрнутыми.
 
-Перед подключением разблокируйте связку ключей Secret Service, например GNOME Keyring. Для настройки DNS в профиле нужна активная служба `systemd-resolved`. Плагин не изменяет системные настройки резолвера.
+Для настройки DNS в профиле нужна активная служба `systemd-resolved`. Плагин не изменяет системные настройки резолвера.
 
 1. Установите и включите плагин командой `omarchy plugin add https://github.com/Dusec82/omarchy-sstp-manager --enable`.
 2. Откройте SSTP Manager на панели. При необходимости переместите виджет командой `omarchy bar move org.dusec.sstp-manager --section right` и перезапустите оболочку через `omarchy restart shell`.
@@ -106,9 +108,11 @@ The helper passes PPP `noauth` for client mode. This disables server authenticat
 
 ## Пароли VPN
 
-Нужны утилита `secret-tool` из libsecret и разблокированная связка ключей Secret Service (например, GNOME Keyring). Перенос произойдёт при первом подключении, тесте, выдаче разрешения или сохранении старого профиля. Для переноса всех профилей выполните `python3 ~/.config/omarchy/plugins/org.dusec.sstp-manager/scripts/backend.py migrate` от обычного пользователя. Плагин удаляет пароль из JSON только после чтения и сверки записи. Старые резервные копии могут содержать пароли. После переноса заново разрешите подключение без пароля администратора.
+SSTP Manager использует утилиту `secret-tool` из libsecret и службу Secret Service, например GNOME Keyring. В Omarchy при входе по паролю GNOME Keyring обычно разблокируется автоматически. Разблокируйте связку вручную, только если система попросит.
 
-Дубликат получает отдельную запись в связке ключей. При удалении профиля удаляется и его запись. На другом ПК введите пароль заново. Если связка заблокирована, разблокируйте её. Отключение VPN доступно и при заблокированной связке.
+Перенос произойдёт при первом подключении, тесте, выдаче разрешения или сохранении старого профиля. Для переноса всех профилей выполните `python3 ~/.config/omarchy/plugins/org.dusec.sstp-manager/scripts/backend.py migrate` от обычного пользователя. Плагин удаляет пароль из JSON только после чтения и сверки записи. Старые резервные копии могут содержать пароли. После переноса заново разрешите подключение без пароля администратора.
+
+Дубликат получает отдельную запись в связке ключей. При удалении профиля удаляется и его запись. На другом ПК введите пароль заново. Отключение VPN доступно и при заблокированной связке.
 
 ## Подключение без пароля администратора
 
